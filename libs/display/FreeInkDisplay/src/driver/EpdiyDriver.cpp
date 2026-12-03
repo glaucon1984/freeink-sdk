@@ -54,7 +54,11 @@ RefreshMode g_baseMode = RefreshMode::Fast;
 // The TPS65185 rails stay up this long after a frame, so frames in quick
 // succession (typing, list scrolling) skip the ~85 ms power-up. EPDiy advises
 // against holding VCOM on the glass, so the hold is kept short.
-constexpr uint64_t kPowerHoldUs = 1000 * 1000;
+// FREEINK_EPDIY_POWER_HOLD_MS=0 drops them right after every frame instead.
+#ifndef FREEINK_EPDIY_POWER_HOLD_MS
+#define FREEINK_EPDIY_POWER_HOLD_MS 1000
+#endif
+constexpr uint64_t kPowerHoldUs = FREEINK_EPDIY_POWER_HOLD_MS * 1000ULL;
 bool g_powered = false;
 esp_timer_handle_t g_powerOffTimer = nullptr;
 SemaphoreHandle_t g_powerLock = nullptr;
@@ -247,7 +251,11 @@ void drawFront(Draw how) {
     if (err != EPD_DRAW_SUCCESS) g_resyncPending = true;
   }
   // The rails drop kPowerHoldUs after the last frame (see kPowerHoldUs).
-  esp_timer_start_once(g_powerOffTimer, kPowerHoldUs);
+  if (kPowerHoldUs == 0) {
+    powerOffLocked();
+  } else {
+    esp_timer_start_once(g_powerOffTimer, kPowerHoldUs);
+  }
   static const char* const kDrawNames[] = {"GC16 reinforced", "GC16 all", "tuned", "tuned clean",
                                            "tuned clean from front"};
   const int64_t endUs = esp_timer_get_time();
