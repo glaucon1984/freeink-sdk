@@ -32,6 +32,13 @@ constexpr uint8_t TPS_PG_ALL_GOOD = 0xFA;
 // Power-up order and delays used by the vendor firmware.
 constexpr uint8_t TPS_UPSEQ0_VALUE = 0xE4;
 constexpr uint8_t TPS_UPSEQ1_VALUE = 0x55;
+// From WAKEUP high to the first I2C access. The TPS65185 needs 1.8 ms; the
+// vendor firmware waits 4 ms (EPD_TPS_WAKEUP_DELAY_US; 50 ms in its v2.0.71).
+#ifndef FREEINK_TPS65185_WAKEUP_DELAY_MS
+#define FREEINK_TPS65185_WAKEUP_DELAY_MS 4
+#endif
+constexpr uint32_t TPS_WAKEUP_DELAY_MS = FREEINK_TPS65185_WAKEUP_DELAY_MS;
+constexpr uint32_t TPS_WAKEUP_LIMIT_MS = 50;  // the fixed wait this replaced
 
 constexpr uint16_t TPS_LINES = (1u << PIN_TPS_VCOM_CTRL) | (1u << PIN_TPS_PWRUP) | (1u << PIN_TPS_WAKEUP);
 
@@ -189,10 +196,19 @@ bool powerOnOnce(epd_ctrl_state_t* state) {
   tpsPwrup = false;
   tpsVcomCtrl = false;
   boardSetCtrl(state, &mask);
-  delay(50);
+  delay(TPS_WAKEUP_DELAY_MS);
 
+  // Woken while it is still running the power-down of the frame before (a
+  // frame that starts within a few milliseconds of the last), the chip takes
+  // longer to answer. Keep asking for as long as the old fixed wait took,
+  // rather than going through a whole power cycle.
   uint8_t revision = 0;
-  if (!tpsRead(TPS_REVID, revision)) {
+  bool answered = tpsRead(TPS_REVID, revision);
+  for (uint32_t waited = TPS_WAKEUP_DELAY_MS; !answered && waited < TPS_WAKEUP_LIMIT_MS; waited += 2) {
+    delay(2);
+    answered = tpsRead(TPS_REVID, revision);
+  }
+  if (!answered) {
     ESP_LOGE(TAG, "TPS65185 does not answer at 0x%02X", TPS65185_ADDR);
     return false;
   }
