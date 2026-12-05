@@ -25,6 +25,12 @@ extern "C" {
 #include <epd_highlevel.h>
 #include <epdiy.h>
 #include <waveforms/my_waveform.h>
+// Start-to-start time of the last draw's phases, in microseconds (EPDiy's LCD
+// renderer; it has no header for this).
+void epd_lcd_get_timing(int* average, int* minimum, int* maximum);
+// What turning one row into panel data cost the slower line producer in the
+// last draw, in tenths of a microsecond.
+void epd_lcd_get_feed_cost(int* tenth_us_per_row);
 }
 #endif
 
@@ -180,6 +186,20 @@ bool g_deepInk = false;
 // its ink is deeper than the calibration table's clearing reaches.
 bool g_builtinInk = false;
 
+// The wipe asked for the next frame (setNextFrameWipe) as EPDiy mode bits, or
+// 0. One display call takes it, whether or not that call sweeps.
+uint32_t g_wipeMode = 0;
+// Swept frames that failed and were redrawn plain. The band lookup costs more
+// per row than the plain one, so a line feed that cannot keep up shows here.
+uint8_t g_wipeFaults = 0;
+constexpr uint8_t kWipeFaultLimit = 3;
+
+uint32_t takeWipe() {
+  const uint32_t mode = g_wipeMode;
+  g_wipeMode = 0;
+  return mode;
+}
+
 // How a frame reaches the glass.
 enum class Draw : uint8_t {
   Gc16Reinforced,  // trimmed transitions with gentle black/white same-color reinforcement
@@ -191,6 +211,7 @@ enum class Draw : uint8_t {
 };
 
 void drawFront(Draw how) {
+  const uint32_t wipeAsked = takeWipe();
   xSemaphoreTake(g_powerLock, portMAX_DELAY);
   const int64_t startUs = esp_timer_get_time();
   esp_timer_stop(g_powerOffTimer);
@@ -215,6 +236,9 @@ void drawFront(Draw how) {
     waveform = my_waveform_tuned();
 #endif
   epd_hl_waveform(&g_hl, waveform);
+  // Only the trimmed table's Fast frame is swept.
+  uint32_t wipe = how == Draw::Gc16Reinforced && fast && g_wipeFaults < kWipeFaultLimit ? wipeAsked : 0;
+  const bool swept = wipe != 0;
   const auto run = [&]() -> enum EpdDrawError {
     switch (how) {
       case Draw::Tuned:
@@ -241,7 +265,7 @@ void drawFront(Draw how) {
       }
       case Draw::Gc16Reinforced:
         // Only the trimmed table has gentle diagonals; retain differential fallback on allocation failure.
-        return fast ? epd_hl_update_screen_full(&g_hl, MODE_GC16, temperature)
+        return fast ? epd_hl_update_screen_full(&g_hl, static_cast<EpdDrawMode>(MODE_GC16 | wipe), temperature)
                     : epd_hl_update_screen(&g_hl, MODE_GC16, temperature);
       case Draw::Gc16All:
         return epd_hl_update_screen_full(&g_hl, MODE_GC16, temperature);
@@ -249,6 +273,26 @@ void drawFront(Draw how) {
     return EPD_DRAW_SUCCESS;
   };
   enum EpdDrawError err = run();
+  bool sweepRefused = false;
+  if (wipe && err != EPD_DRAW_SUCCESS) {
+    if (err & EPD_DRAW_EMPTY_LINE_QUEUE) {
+      // EPDiy records a frame as drawn only when it succeeds, so the plain run
+      // drives every pixel from its recorded level, as the redraw below does.
+      ++g_wipeFaults;
+      int sweptRowCost = 0;
+      epd_lcd_get_feed_cost(&sweptRowCost);
+      LOG_ERR(TAG, "swept frame failed (0x%x, %u of %u, row=%d.%d); redrawing it plain", static_cast<unsigned>(err),
+              static_cast<unsigned>(g_wipeFaults), static_cast<unsigned>(kWipeFaultLimit), sweptRowCost / 10,
+              sweptRowCost % 10);
+    } else {
+      // Refused before anything was driven: EPDiy sweeps only a frame with at
+      // most 16 different old/new level pairs, which a page after a picture or
+      // a gray screen can exceed.
+      sweepRefused = true;
+    }
+    wipe = 0;
+    err = run();
+  }
   const int64_t drawnUs = esp_timer_get_time();
   if (err & EPD_DRAW_EMPTY_LINE_QUEUE) {
     // A line-stream fault aborts the waveform partway, leaving pixels half
@@ -268,10 +312,20 @@ void drawFront(Draw how) {
   static const char* const kDrawNames[] = {"GC16 reinforced", "GC16 all", "tuned", "tuned clean",
                                            "tuned clean from front"};
   const int64_t endUs = esp_timer_get_time();
-  LOG_INF(TAG, "%s frame: %lld ms (power on %lld, waveform %lld) waveform=%s skipped=%d+%d result=0x%x",
+  // wipe: 0 plain, 1 swept, 2 a swept frame that failed and was redrawn plain,
+  // 3 a sweep EPDiy refused, drawn plain.
+  // phase: average (shortest-longest) start-to-start time of the phases, in us.
+  // row: what one row cost the slower line producer, in us (it has about 32).
+  int phaseAvg = 0, phaseMin = 0, phaseMax = 0, rowCost = 0;
+  epd_lcd_get_timing(&phaseAvg, &phaseMin, &phaseMax);
+  epd_lcd_get_feed_cost(&rowCost);
+  LOG_INF(TAG,
+          "%s frame: %lld ms (power on %lld, waveform %lld) waveform=%s skipped=%d+%d wipe=%d phase=%d(%d-%d) "
+          "row=%d.%d result=0x%x",
           kDrawNames[static_cast<uint8_t>(how)], static_cast<long long>((endUs - startUs) / 1000),
           static_cast<long long>((poweredUs - startUs) / 1000), static_cast<long long>((drawnUs - poweredUs) / 1000),
           how == Draw::Gc16Reinforced && fast ? "trimmed" : "full", epd_last_leading_skip(), epd_last_trailing_skip(),
+          swept ? (wipe ? 1 : sweepRefused ? 3 : 2) : 0, phaseAvg, phaseMin, phaseMax, rowCost / 10, rowCost % 10,
           static_cast<unsigned>(err));
   g_glassMatchesFront = err == EPD_DRAW_SUCCESS;
   if (err == EPD_DRAW_SUCCESS) {
@@ -346,6 +400,7 @@ void EpdiyDriver::display(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, R
   if (g_firstFrameAllPixels || g_resyncPending) {
     how = Draw::Gc16All;
   } else if (mode == RefreshMode::Fast && changed == 0 && g_glassMatchesFront) {
+    takeWipe();
     return;  // nothing to drive; skip the TPS65185 power-up
   }
   g_resyncPending = false;
@@ -384,7 +439,10 @@ void EpdiyDriver::displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, cons
   (void)factoryMode;
   if (!g_started) return;
   const bool grey = overlayGray();
-  if (!grey && !g_basePending) return;
+  if (!grey && !g_basePending) {
+    takeWipe();
+    return;
+  }
   // One waveform for the staged base and grey pixels, using the base refresh mode.
   Draw how = Draw::Gc16Reinforced;
   if (g_basePending) {
@@ -397,6 +455,32 @@ void EpdiyDriver::displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, cons
 }
 
 void EpdiyDriver::setOverlayFullTone(bool fullTone) { g_pictureTones = fullTone; }
+
+void EpdiyDriver::setNextFrameWipe(WipeDirection direction) {
+  // EPDiy's two orientation bits: 0 and 3 put the bands along the rows, 1 and
+  // 2 along the columns; 0 and 2 start the sweep at the far end.
+  uint32_t orient = 0;
+  switch (direction) {
+    case WipeDirection::None:
+      g_wipeMode = 0;
+      return;
+    case WipeDirection::TowardTop:
+      orient = 0;
+      break;
+    case WipeDirection::TowardRight:
+      orient = 1;
+      break;
+    case WipeDirection::TowardLeft:
+      orient = 2;
+      break;
+    case WipeDirection::TowardBottom:
+      orient = 3;
+      break;
+  }
+  // MODE_SPATIAL_DRIVE_WHITE keeps the trimmed table's top-up of white that
+  // stays white, as a plain Fast frame has it.
+  g_wipeMode = MODE_SPATIAL_WIPE_GL | MODE_SPATIAL_DRIVE_WHITE | (orient << 13);
+}
 
 void EpdiyDriver::displayGrayscaleBase(EpdBus& bus, const uint8_t* fb, RefreshMode fallback, bool turnOff) {
   (void)bus;
@@ -500,6 +584,7 @@ bool EpdiyDriver::displayGray16Image(EpdBus& bus, const uint8_t* levels, bool tu
     // change without the cycle left it darker still).
     how = g_glassMatchesFront ? Draw::TunedCleanFromFront : Draw::TunedClean;
   } else if (fast && changed == 0 && g_glassMatchesFront) {
+    takeWipe();
     return true;  // already on the glass
   }
   drawFront(how);

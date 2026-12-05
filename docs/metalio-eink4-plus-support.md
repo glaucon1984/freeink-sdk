@@ -138,6 +138,35 @@ scan above (`kInkLevel` in `EpdiyDriver.cpp`). A fast turn to the image already
 on the glass draws nothing. 16-level images have not been checked on a physical
 unit.
 
+### Page-turn wipe
+
+`setNextFrameWipe(direction)` asks that the next Fast frame appear as a sweep
+across the panel. The frame is drawn as ten bands, each starting its waveform
+one phase (16 ms) after the one before, so the sweep takes about 144 ms. The
+table, and what each pixel gets from it, are those of a plain Fast frame; only
+the start moves. The direction is in frame-buffer coordinates
+(`WipeDirection.h`), so a consumer that draws rotated maps its own.
+
+- The request lasts for one display call. A frame that drives every pixel (Half,
+  Full, the first after `begin()`) and a 16-level image are drawn plain.
+- EPDiy sweeps only a frame with at most 16 different old/new level pairs,
+  which black-and-white text with the two overlay greys never exceeds. A frame
+  with more (the page after a picture) is drawn plain.
+- A swept frame takes about 185 ms longer than a plain one on the device this
+  was measured on: nine more phases, and about 40 ms to pack the frame.
+- It keeps half a frame buffer of PSRAM (416 KB) from the first swept frame on.
+- If the line feed fails in a swept frame, the frame is redrawn plain; after
+  three such frames the wipe stays off until restart. The EPDiy fork's
+  `FREEINK.md` says why the vendor's wipe needed changing for this to hold.
+
+Each frame's log line carries `wipe=` (0 plain, 1 swept, 2 a swept frame that
+failed and was redrawn, 3 a sweep EPDiy refused), `phase=` (average, shortest
+and longest phase period in microseconds) and `row=` (what a row cost the
+slower line producer, in microseconds; it has about 40).
+
+Checked on one Metalio E-Ink4-Plus, by eye in portrait and landscape; no host
+test covers it.
+
 ### Calibrating the 16 levels
 
 `setGray16Levels()` replaces the table 16-level images are drawn with by one

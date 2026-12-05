@@ -21,6 +21,9 @@ namespace freeink {
 
 enum class RefreshMode : uint8_t { Full, Half, Fast };
 enum class GrayPlane : uint8_t { Lsb, Msb };
+// The way a page-turn wipe moves, in frame-buffer coordinates: TowardRight
+// starts at column 0, TowardBottom at row 0 (see setNextFrameWipe).
+enum class WipeDirection : uint8_t { None, TowardRight, TowardLeft, TowardBottom, TowardTop };
 
 struct PanelGeometry {
   uint16_t width;
@@ -252,6 +255,14 @@ class PanelDriver {
   // True asks overlay passes for every gray level the masks carry, where a
   // driver otherwise renders them with fewer levels in less time.
   virtual void setOverlayFullTone(bool fullTone) { (void)fullTone; }
+  // One-shot page-turn wipe: the next frame appears as a sweep across the
+  // panel in `direction` instead of everywhere at once. The request lasts for
+  // one display call (display(), displayGray() or displayGray16Image();
+  // displayGrayscaleBase() only stages and keeps it): a driver that takes it
+  // sweeps only a Fast frame and drops it on any other. Each pixel is driven
+  // exactly as without the wipe, only later along the sweep, so the frame
+  // takes a little longer. Default: ignored.
+  virtual void setNextFrameWipe(WipeDirection direction) { (void)direction; }
   // One-shot host work to run while a page-turn waveform drives the panel,
   // when the CPU would otherwise only poll BUSY. The hook lasts for exactly one
   // display call: set it right before display() or displayGray(); a driver

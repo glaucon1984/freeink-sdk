@@ -53,6 +53,17 @@ class EpdiyDriver : public PanelDriver {
   // True (a page with pictures): overlay grays at a third and two thirds of
   // the way to the paper instead of text's darker edge levels.
   void setOverlayFullTone(bool fullTone) override;
+  // The next Fast frame is drawn as ten bands, each starting its waveform one
+  // phase (about 12 ms) after the one before, so the page appears as a sweep
+  // of about a tenth of a second and the frame ends that much later. The
+  // table and what each pixel gets are those of a plain Fast frame. Frames
+  // that drive every pixel and 16-level images are drawn plain, and so is a
+  // frame with more than 16 different old/new level pairs (the page after a
+  // picture, say): text pages, with or without edge grays, have at most 16.
+  // Costs half a frame buffer of PSRAM (416 KB) from the first swept frame on.
+  // A swept frame whose line feed fails is redrawn plain; after three such
+  // frames the wipe stays off until restart.
+  void setNextFrameWipe(WipeDirection direction) override;
 
   // fast drives the changed pixels; otherwise every pixel (as Half).
   bool supportsGray16Image() const override { return true; }

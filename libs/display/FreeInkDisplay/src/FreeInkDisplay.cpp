@@ -1254,6 +1254,28 @@ void FreeInkDisplay::setOverlayFullTone(const bool fullTone) {
   if (_driver) _driver->setOverlayFullTone(fullTone);
 }
 
+void FreeInkDisplay::setNextFrameWipe(const WipeDirection direction) {
+  if (!_driver) return;
+  freeink::WipeDirection internal = freeink::WipeDirection::None;
+  switch (direction) {
+    case WipeDirection::None:
+      break;
+    case WipeDirection::TowardRight:
+      internal = freeink::WipeDirection::TowardRight;
+      break;
+    case WipeDirection::TowardLeft:
+      internal = freeink::WipeDirection::TowardLeft;
+      break;
+    case WipeDirection::TowardBottom:
+      internal = freeink::WipeDirection::TowardBottom;
+      break;
+    case WipeDirection::TowardTop:
+      internal = freeink::WipeDirection::TowardTop;
+      break;
+  }
+  _driver->setNextFrameWipe(internal);
+}
+
 void FreeInkDisplay::setRefreshIdleHook(void (*hook)(void* ctx), void* ctx) {
   if (_driver) _driver->setRefreshIdleHook(hook, ctx);
 }

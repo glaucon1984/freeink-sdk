@@ -33,6 +33,12 @@ class FreeInkDisplay {
   // Refresh modes (public contract — full / balanced-half / fast).
   enum RefreshMode { FULL_REFRESH, HALF_REFRESH, FAST_REFRESH };
 
+  // The way a page-turn wipe moves across the panel (setNextFrameWipe), in
+  // frame-buffer coordinates, panel-native like the buffer itself:
+  // TowardRight starts at column 0 and ends at the last column, TowardBottom
+  // starts at row 0. A host that draws rotated maps its own direction to these.
+  enum class WipeDirection : uint8_t { None, TowardRight, TowardLeft, TowardBottom, TowardTop };
+
   // Select panel geometry/controller before begin().
   void setDisplayX3();
   void setDisplayM5PaperColor();
@@ -316,6 +322,10 @@ class FreeInkDisplay {
   void setReaderRefresh(bool reading);
   // True asks overlay passes for every gray level (see PanelDriver::setOverlayFullTone).
   void setOverlayFullTone(bool fullTone);
+  // One-shot: the next Fast frame sweeps across the panel in `direction`, in
+  // frame-buffer coordinates (see PanelDriver::setNextFrameWipe). Ignored by
+  // drivers without a wipe.
+  void setNextFrameWipe(WipeDirection direction);
   // One-shot work to run while the next display call's page-turn waveform
   // drives the panel; it lasts for that one call. It must not touch the
   // display or write its frame buffer, and runs with the caller's locks held
