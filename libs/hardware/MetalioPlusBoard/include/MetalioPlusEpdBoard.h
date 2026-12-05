@@ -9,6 +9,7 @@
 // (XSTL on GPIO4, MODE on GPIO19).
 
 #include <MetalioEInk4PlusBoard.h>
+#include <MetalioPlusPanelVcom.h>
 #include <stdint.h>
 
 extern "C" {
@@ -19,7 +20,6 @@ namespace freeink {
 namespace metalioplus {
 
 constexpr uint8_t TPS65185_ADDR = 0x68;
-constexpr int DEFAULT_VCOM_MV = 1200;
 
 // EPDiy board definition. Pass it to epd_init() with the E0470A14_AF display.
 const EpdBoardDefinition& epdBoard();

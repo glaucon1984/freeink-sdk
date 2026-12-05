@@ -302,7 +302,7 @@ void EpdiyDriver::begin(EpdBus& bus) {
   // EPD_LUT_64K selects the S31 pixel-pair lookup; the 1K lookup underruns the
   // LCD stream on this panel (see libs/display/Epdiy/NOTICE.md).
   epd_init(&metalioplus::epdBoard(), &E0470A14_AF, EPD_LUT_64K);
-  epd_set_vcom(metalioplus::DEFAULT_VCOM_MV);
+  epd_set_vcom(metalioplus::panelVcomMv());  // the default, unless the consumer set one before begin()
   epd_set_rotation(EPD_ROT_LANDSCAPE);
   my_waveform_init();
   g_hl = epd_hl_init(&MY_WAVEFORM);

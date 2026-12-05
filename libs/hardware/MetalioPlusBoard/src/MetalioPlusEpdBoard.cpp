@@ -300,5 +300,13 @@ const EpdBoardDefinition& epdBoard() { return BOARD; }
 
 bool panelPowerGood() { return tpsOk; }
 
+bool setPanelVcomMv(int mv) {
+  if (mv < MIN_VCOM_MV || mv > MAX_VCOM_MV || mv % 10 != 0) return false;
+  vcomMv = mv;
+  return true;
+}
+
+int panelVcomMv() { return vcomMv; }
+
 }  // namespace metalioplus
 }  // namespace freeink
