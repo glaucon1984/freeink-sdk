@@ -138,6 +138,37 @@ scan above (`kInkLevel` in `EpdiyDriver.cpp`). A fast turn to the image already
 on the glass draws nothing. 16-level images have not been checked on a physical
 unit.
 
+### Text pages: early power-up and the start-aligned table
+
+Two things shorten the wait before a page of text starts to change. Both were
+measured on one Metalio E-Ink4-Plus.
+
+- **Early power-up.** `displayGrayscaleBase()` only stages a frame: the host
+  then draws the grey planes, and `displayGray()` drives the panel. The driver
+  brings the TPS65185 rails up during that drawing, on a task of its own
+  (`epd_prepower`), so the frame does not wait about 38 ms for them. If no
+  frame follows within 500 ms the rails drop again. While the host's drawing
+  keeps the processor busy the power-up takes longer (about 130 ms was seen)
+  and still ends about when the frame starts. The frame line's `early=` is how
+  long the rails had been up when the frame arrived; `power on` is then what
+  the frame still had to wait.
+- **The start-aligned table.** A Fast frame without picture tones
+  (`setOverlayFullTone(false)`) is drawn with `my_waveform_fast_start()`: the
+  trimmed GC16 with every transition starting in the table's first phase
+  instead of ending in its last. Each level pair keeps its sequence, so a pixel
+  is driven as before, only earlier. In the trimmed table black-to-white and
+  white-to-black waited about eleven phases (175 ms) for the pairs with the
+  longest sequence, the grey edges where the old frame had ink; now they start
+  at once and the grey edges finish last. Unchanged black and white get their
+  top-up after the black/white changes. A frame of text with grey edges runs 29
+  phases where it ran 31. The frame line names the table: `waveform=start`,
+  `trimmed` or `full`.
+
+`-DFREEINK_EPDIY_FRAME_PARTS_LOG=1` adds a second log line per frame, `frame
+parts ms:`, with the time spent expanding the frame, overlaying the greys,
+building the difference image, on the phases, and copying the front buffer,
+and with how long the early power-up waited to start and took.
+
 ### Page-turn wipe
 
 `setNextFrameWipe(direction)` asks that the next Fast frame appear as a sweep

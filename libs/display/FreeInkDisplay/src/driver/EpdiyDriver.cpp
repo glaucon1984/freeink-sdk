@@ -9,6 +9,7 @@
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
+#include <freertos/task.h>
 
 // Use the firmware serial logger when available; IDF logs may use another console.
 #if __has_include(<Logging.h>)
@@ -31,7 +32,15 @@ void epd_lcd_get_timing(int* average, int* minimum, int* maximum);
 // What turning one row into panel data cost the slower line producer in the
 // last draw, in tenths of a microsecond.
 void epd_lcd_get_feed_cost(int* tenth_us_per_row);
+// Phases the last draw ran and how long they took together, in microseconds.
+void epd_lcd_get_cycle(int* phases, int* cycle_us);
 }
+#endif
+
+// A second log line per frame with where the frame's time went, for test
+// builds: -DFREEINK_EPDIY_FRAME_PARTS_LOG=1.
+#ifndef FREEINK_EPDIY_FRAME_PARTS_LOG
+#define FREEINK_EPDIY_FRAME_PARTS_LOG 0
 #endif
 
 namespace freeink {
@@ -66,6 +75,8 @@ RefreshMode g_baseMode = RefreshMode::Fast;
 #endif
 constexpr uint64_t kPowerHoldUs = FREEINK_EPDIY_POWER_HOLD_MS * 1000ULL;
 bool g_powered = false;
+// When the rails came up ahead of a frame (prePowerTask), or 0.
+int64_t g_prePoweredUs = 0;
 esp_timer_handle_t g_powerOffTimer = nullptr;
 SemaphoreHandle_t g_powerLock = nullptr;
 
@@ -73,6 +84,7 @@ void powerOffLocked() {
   if (g_powerOffTimer) esp_timer_stop(g_powerOffTimer);
   if (g_powered) epd_poweroff();
   g_powered = false;
+  g_prePoweredUs = 0;
 }
 
 void powerOffTimerFired(void*) {
@@ -80,6 +92,47 @@ void powerOffTimerFired(void*) {
   if (xSemaphoreTake(g_powerLock, 0) != pdTRUE) return;
   powerOffLocked();
   xSemaphoreGive(g_powerLock);
+}
+
+// displayGrayscaleBase() only stages a frame: the host then draws the gray
+// planes and displayGray() drives the panel. The rails come up during that
+// drawing, on a task of their own, so the frame does not wait about 40 ms for
+// them. If no frame follows they drop after kPrePowerLimitUs.
+constexpr uint64_t kPrePowerLimitUs = 500 * 1000ULL;
+TaskHandle_t g_prePowerTask = nullptr;
+// Set by deepSleep(): nothing powers the panel after it.
+bool g_asleep = false;
+// For the frame parts line: when the early power-up was asked for, how long
+// the task took to start on it, and how long the power-up itself took.
+int64_t g_prePowerAskedUs = 0;
+int64_t g_prePowerWaitUs = 0;
+int64_t g_prePowerTookUs = 0;
+// Preparing the frame before drawFront(): the 1-bpp frame expanded into the
+// front buffer, and the gray planes painted over it.
+int64_t g_expandUs = 0;
+int64_t g_overlayUs = 0;
+
+void prePowerTask(void*) {
+  for (;;) {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    xSemaphoreTake(g_powerLock, portMAX_DELAY);
+    if (!g_powered && !g_asleep && g_basePending) {
+      const int64_t beganUs = esp_timer_get_time();
+      g_prePowerWaitUs = beganUs - g_prePowerAskedUs;
+      epd_poweron();
+      g_prePowerTookUs = esp_timer_get_time() - beganUs;
+      g_powered = true;
+      if (metalioplus::panelPowerGood()) {
+        g_prePoweredUs = esp_timer_get_time();
+        esp_timer_stop(g_powerOffTimer);
+        esp_timer_start_once(g_powerOffTimer, kPrePowerLimitUs);
+      } else {
+        // The frame powers up itself and reports a failure.
+        powerOffLocked();
+      }
+    }
+    xSemaphoreGive(g_powerLock);
+  }
 }
 
 // One 1-bpp byte (MSB = leftmost pixel, set = white) as four 4-bpp bytes.
@@ -212,9 +265,18 @@ enum class Draw : uint8_t {
 
 void drawFront(Draw how) {
   const uint32_t wipeAsked = takeWipe();
-  xSemaphoreTake(g_powerLock, portMAX_DELAY);
+  // Taken before the lock, so a wait for rails that are still coming up early
+  // (prePowerTask) counts as this frame's power-on time.
   const int64_t startUs = esp_timer_get_time();
+  xSemaphoreTake(g_powerLock, portMAX_DELAY);
   esp_timer_stop(g_powerOffTimer);
+  g_asleep = false;
+  // How long the rails had been up for this frame when it arrived, or 0.
+  const int64_t earlyUs = g_powered && g_prePoweredUs ? esp_timer_get_time() - g_prePoweredUs : 0;
+  g_prePoweredUs = 0;
+  [[maybe_unused]] const int64_t prePowerWaitUs = g_prePowerWaitUs;
+  [[maybe_unused]] const int64_t prePowerTookUs = g_prePowerTookUs;
+  g_prePowerWaitUs = g_prePowerTookUs = 0;
   if (!g_powered) {
     epd_poweron();
     g_powered = true;
@@ -231,6 +293,13 @@ void drawFront(Draw how) {
   // The trimmed table reinforces same-color endpoints; cleanup keeps the full erase/redraw table.
   const EpdWaveform* fast = my_waveform_fast();
   const EpdWaveform* waveform = how == Draw::Gc16Reinforced && fast ? fast : &MY_WAVEFORM;
+  // A page of text gets the trimmed table with every transition starting in
+  // the frame's first phase: black and white change at once instead of waiting
+  // for the gray edges, which take longest. A page with pictures keeps the
+  // trimmed table, whose grays all arrive together.
+  const EpdWaveform* fastStart = my_waveform_fast_start();
+  const bool startAligned = how == Draw::Gc16Reinforced && fast && fastStart && !g_pictureTones;
+  if (startAligned) waveform = fastStart;
 #ifdef MY_WAVEFORM_HAS_TUNED
   if ((how == Draw::Tuned || how == Draw::TunedClean || how == Draw::TunedCleanFromFront) && my_waveform_tuned())
     waveform = my_waveform_tuned();
@@ -312,6 +381,8 @@ void drawFront(Draw how) {
   static const char* const kDrawNames[] = {"GC16 reinforced", "GC16 all", "tuned", "tuned clean",
                                            "tuned clean from front"};
   const int64_t endUs = esp_timer_get_time();
+  // early: how long the rails had been up when the frame arrived (prePowerTask);
+  // power on is then 0, or what was left of the power-up.
   // wipe: 0 plain, 1 swept, 2 a swept frame that failed and was redrawn plain,
   // 3 a sweep EPDiy refused, drawn plain.
   // phase: average (shortest-longest) start-to-start time of the phases, in us.
@@ -320,13 +391,32 @@ void drawFront(Draw how) {
   epd_lcd_get_timing(&phaseAvg, &phaseMin, &phaseMax);
   epd_lcd_get_feed_cost(&rowCost);
   LOG_INF(TAG,
-          "%s frame: %lld ms (power on %lld, waveform %lld) waveform=%s skipped=%d+%d wipe=%d phase=%d(%d-%d) "
-          "row=%d.%d result=0x%x",
+          "%s frame: %lld ms (power on %lld, early %lld, waveform %lld) waveform=%s skipped=%d+%d wipe=%d "
+          "phase=%d(%d-%d) row=%d.%d result=0x%x",
           kDrawNames[static_cast<uint8_t>(how)], static_cast<long long>((endUs - startUs) / 1000),
-          static_cast<long long>((poweredUs - startUs) / 1000), static_cast<long long>((drawnUs - poweredUs) / 1000),
-          how == Draw::Gc16Reinforced && fast ? "trimmed" : "full", epd_last_leading_skip(), epd_last_trailing_skip(),
-          swept ? (wipe ? 1 : sweepRefused ? 3 : 2) : 0, phaseAvg, phaseMin, phaseMax, rowCost / 10, rowCost % 10,
-          static_cast<unsigned>(err));
+          static_cast<long long>((poweredUs - startUs) / 1000), static_cast<long long>(earlyUs / 1000),
+          static_cast<long long>((drawnUs - poweredUs) / 1000),
+          startAligned ? "start" : how == Draw::Gc16Reinforced && fast ? "trimmed" : "full", epd_last_leading_skip(),
+          epd_last_trailing_skip(), swept ? (wipe ? 1 : sweepRefused ? 3 : 2) : 0, phaseAvg, phaseMin, phaseMax,
+          rowCost / 10, rowCost % 10, static_cast<unsigned>(err));
+#if FREEINK_EPDIY_FRAME_PARTS_LOG
+  {
+    // expand, overlay: preparing the front buffer before this function.
+    // diff: the difference image. setup: the rest of the draw before its
+    // first phase and after its last. scan: the phases. copy: front to back.
+    // prepower: how long the early power-up waited to start, and took.
+    int diffUs = 0, drawUs = 0, copyUs = 0, phases = 0, cycleUs = 0;
+    epd_hl_last_timing(&diffUs, &drawUs, &copyUs);
+    epd_lcd_get_cycle(&phases, &cycleUs);
+    LOG_INF(TAG,
+            "frame parts ms: expand=%lld overlay=%lld diff=%d setup=%d scan=%d phases=%d copy=%d prepower=%lld+%lld",
+            static_cast<long long>(g_expandUs / 1000), static_cast<long long>(g_overlayUs / 1000), diffUs / 1000,
+            (drawUs - cycleUs) / 1000, cycleUs / 1000, phases, copyUs / 1000,
+            static_cast<long long>(prePowerWaitUs / 1000), static_cast<long long>(prePowerTookUs / 1000));
+  }
+#endif
+  g_expandUs = 0;
+  g_overlayUs = 0;
   g_glassMatchesFront = err == EPD_DRAW_SUCCESS;
   if (err == EPD_DRAW_SUCCESS) {
     g_deepInk = how == Draw::Gc16All;
@@ -353,6 +443,9 @@ void EpdiyDriver::begin(EpdBus& bus) {
   g_powerLock = xSemaphoreCreateMutex();
   const esp_timer_create_args_t timerArgs = {.callback = powerOffTimerFired, .name = "epd_power_off"};
   esp_timer_create(&timerArgs, &g_powerOffTimer);
+  // Above the host's render task, so its short bus transfers are not held up
+  // by the drawing they run beside; it sleeps through the rails' rise.
+  if (xTaskCreate(prePowerTask, "epd_prepower", 4096, nullptr, 2, &g_prePowerTask) != pdPASS) g_prePowerTask = nullptr;
   // EPD_LUT_64K selects the S31 pixel-pair lookup; the 1K lookup underruns the
   // LCD stream on this panel (see libs/display/Epdiy/NOTICE.md).
   epd_init(&metalioplus::epdBoard(), &E0470A14_AF, EPD_LUT_64K);
@@ -383,6 +476,7 @@ void EpdiyDriver::deepSleep(EpdBus& bus) {
   if (g_started && g_glassMatchesFront && !g_deepInk) drawFront(Draw::Gc16All);
   if (!g_started) return;
   xSemaphoreTake(g_powerLock, portMAX_DELAY);
+  g_asleep = true;
   powerOffLocked();
   xSemaphoreGive(g_powerLock);
 }
@@ -392,7 +486,9 @@ void EpdiyDriver::display(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, R
   (void)prev;
   (void)turnOff;  // the rails are always dropped below
   if (!g_started || !fb) return;
+  const int64_t expandStartUs = esp_timer_get_time();
   const uint32_t changed = expandFrame(fb);
+  g_expandUs = esp_timer_get_time() - expandStartUs;
   g_basePending = false;  // a plain frame replaces any staged grayscale base
   // Full and Half drive every pixel; driving only the changed ones left traces
   // of earlier frames.
@@ -438,7 +534,9 @@ void EpdiyDriver::displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, cons
   (void)lut;
   (void)factoryMode;
   if (!g_started) return;
+  const int64_t overlayStartUs = esp_timer_get_time();
   const bool grey = overlayGray();
+  g_overlayUs = esp_timer_get_time() - overlayStartUs;
   if (!grey && !g_basePending) {
     takeWipe();
     return;
@@ -486,11 +584,16 @@ void EpdiyDriver::displayGrayscaleBase(EpdBus& bus, const uint8_t* fb, RefreshMo
   (void)bus;
   (void)turnOff;
   if (!g_started || !fb) return;
+  const int64_t expandStartUs = esp_timer_get_time();
   expandFrame(fb);
+  g_expandUs = esp_timer_get_time() - expandStartUs;
   g_basePending = true;
   g_baseMode = fallback;
   // Until displayGray() draws it, the glass no longer matches the front buffer.
   g_glassMatchesFront = false;
+  // Bring the rails up while the host draws the gray planes (prePowerTask).
+  g_prePowerAskedUs = esp_timer_get_time();
+  if (g_prePowerTask) xTaskNotifyGive(g_prePowerTask);
 }
 
 bool EpdiyDriver::setGray16Levels(EpdBus& bus, const uint8_t (*paths)[3]) {
