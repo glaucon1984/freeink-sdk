@@ -112,11 +112,16 @@ int64_t g_prePowerTookUs = 0;
 int64_t g_expandUs = 0;
 int64_t g_overlayUs = 0;
 
+// The host said a frame is about to be asked for (expectFrame).
+volatile bool g_frameExpected = false;
+
 void prePowerTask(void*) {
   for (;;) {
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
     xSemaphoreTake(g_powerLock, portMAX_DELAY);
-    if (!g_powered && !g_asleep && g_basePending) {
+    const bool wanted = g_basePending || g_frameExpected;
+    g_frameExpected = false;
+    if (!g_powered && !g_asleep && wanted) {
       const int64_t beganUs = esp_timer_get_time();
       g_prePowerWaitUs = beganUs - g_prePowerAskedUs;
       epd_poweron();
@@ -222,6 +227,49 @@ bool overlayGray() {
   return any;
 }
 
+// The 4-bpp bytes of eight pixels as expandFrame() and overlayGray() leave
+// them: the 1-bpp byte expanded, with the planes' gray pixels over it.
+inline uint32_t composeGroup(uint8_t bw, uint8_t l, uint8_t m, uint8_t dark, uint8_t light) {
+  uint32_t out = g_expand[bw];
+  const uint8_t any = l | m;
+  if (any == 0) return out;
+  for (uint8_t bit = 0; bit < 8; ++bit) {
+    const uint8_t mask = 0x80 >> bit;
+    if ((any & mask) == 0) continue;
+    const uint32_t level = (m & mask) && !(l & mask) ? light : dark;
+    const uint8_t shift = static_cast<uint8_t>(8 * (bit / 2) + ((bit & 1) ? 4 : 0));
+    out = (out & ~(0xFu << shift)) | (level << shift);
+  }
+  return out;
+}
+
+// A frame prepared ahead (prepareNextFrame). EPDiy holds its 4-bpp frame, its
+// difference image and its packed page; the planes are in g_lsb and g_msb, and
+// this is the 1-bpp frame it was made from, to find at the turn what the host
+// changed since (the status bar). Any other frame, staged or drawn, drops it.
+bool g_aheadReady = false;
+uint8_t* g_aheadBw = nullptr;
+uint8_t* g_aheadFront = nullptr;
+// displayPreparedFrame() made the prepared frame the front buffer; the next
+// drawFront() draws it without building the difference image.
+bool g_aheadAdopted = false;
+// For the frame parts line: comparing and redoing at the turn, and how many
+// 8-pixel groups were redone.
+int64_t g_aheadPatchUs = 0;
+uint32_t g_aheadPatched = 0;
+
+void dropAhead() {
+  if (g_aheadReady) epd_hl_prepared_discard();
+  g_aheadReady = false;
+}
+
+// What the prepared frame is for: a Fast frame of text, changed pixels only,
+// on a glass that shows what EPDiy recorded.
+bool aheadAllowed() {
+  return g_started && !g_asleep && !g_firstFrameAllPixels && !g_resyncPending && !g_basePending &&
+         g_glassMatchesFront && !g_pictureTones && my_waveform_fast() != nullptr;
+}
+
 // A 16-level image's ink (0 white .. 15 darkest, even steps) to the waveform
 // level that shows it, interpolated from the ramp scan above (levels 3/5/7/10
 // at 22/40/62/86% of the way from black to the paper).
@@ -265,6 +313,13 @@ enum class Draw : uint8_t {
 
 void drawFront(Draw how) {
   const uint32_t wipeAsked = takeWipe();
+  // The frame in the front buffer came with its difference image
+  // (displayPreparedFrame); only the first run below may use that.
+  bool adopted = g_aheadAdopted;
+  g_aheadAdopted = false;
+  [[maybe_unused]] const bool wasAdopted = adopted;
+  dropAhead();
+  g_frameExpected = false;
   // Taken before the lock, so a wait for rails that are still coming up early
   // (prePowerTask) counts as this frame's power-on time.
   const int64_t startUs = esp_timer_get_time();
@@ -332,10 +387,13 @@ void drawFront(Draw how) {
         }
         return epd_hl_update_screen_full(&g_hl, MODE_GC16, temperature);
       }
-      case Draw::Gc16Reinforced:
+      case Draw::Gc16Reinforced: {
         // Only the trimmed table has gentle diagonals; retain differential fallback on allocation failure.
-        return fast ? epd_hl_update_screen_full(&g_hl, static_cast<EpdDrawMode>(MODE_GC16 | wipe), temperature)
-                    : epd_hl_update_screen(&g_hl, MODE_GC16, temperature);
+        if (!fast) return epd_hl_update_screen(&g_hl, MODE_GC16, temperature);
+        const auto mode = static_cast<EpdDrawMode>(MODE_GC16 | wipe);
+        return adopted ? epd_hl_update_screen_adopted(&g_hl, mode, temperature)
+                       : epd_hl_update_screen_full(&g_hl, mode, temperature);
+      }
       case Draw::Gc16All:
         return epd_hl_update_screen_full(&g_hl, MODE_GC16, temperature);
     }
@@ -348,6 +406,7 @@ void drawFront(Draw how) {
       // EPDiy records a frame as drawn only when it succeeds, so the plain run
       // drives every pixel from its recorded level, as the redraw below does.
       ++g_wipeFaults;
+      adopted = false;
       int sweptRowCost = 0;
       epd_lcd_get_feed_cost(&sweptRowCost);
       LOG_ERR(TAG, "swept frame failed (0x%x, %u of %u, row=%d.%d); redrawing it plain", static_cast<unsigned>(err),
@@ -356,12 +415,14 @@ void drawFront(Draw how) {
     } else {
       // Refused before anything was driven: EPDiy sweeps only a frame with at
       // most 16 different old/new level pairs, which a page after a picture or
-      // a gray screen can exceed.
+      // a gray screen can exceed. A difference image that came with the frame
+      // still stands.
       sweepRefused = true;
     }
     wipe = 0;
     err = run();
   }
+  adopted = false;
   const int64_t drawnUs = esp_timer_get_time();
   if (err & EPD_DRAW_EMPTY_LINE_QUEUE) {
     // A line-stream fault aborts the waveform partway, leaving pixels half
@@ -405,18 +466,26 @@ void drawFront(Draw how) {
     // diff: the difference image. setup: the rest of the draw before its
     // first phase and after its last. scan: the phases. copy: front to back.
     // prepower: how long the early power-up waited to start, and took.
+    // ahead: 1 for a frame prepared ahead (prepareNextFrame); patch is then
+    // the time to compare it with the frame given at the turn and redo what
+    // differed, in tenths of a millisecond, and groups the 8-pixel groups redone.
     int diffUs = 0, drawUs = 0, copyUs = 0, phases = 0, cycleUs = 0;
     epd_hl_last_timing(&diffUs, &drawUs, &copyUs);
     epd_lcd_get_cycle(&phases, &cycleUs);
     LOG_INF(TAG,
-            "frame parts ms: expand=%lld overlay=%lld diff=%d setup=%d scan=%d phases=%d copy=%d prepower=%lld+%lld",
+            "frame parts ms: expand=%lld overlay=%lld diff=%d setup=%d scan=%d phases=%d copy=%d prepower=%lld+%lld "
+            "ahead=%d patch=%lld.%lld groups=%u",
             static_cast<long long>(g_expandUs / 1000), static_cast<long long>(g_overlayUs / 1000), diffUs / 1000,
             (drawUs - cycleUs) / 1000, cycleUs / 1000, phases, copyUs / 1000,
-            static_cast<long long>(prePowerWaitUs / 1000), static_cast<long long>(prePowerTookUs / 1000));
+            static_cast<long long>(prePowerWaitUs / 1000), static_cast<long long>(prePowerTookUs / 1000),
+            wasAdopted ? 1 : 0, static_cast<long long>(g_aheadPatchUs / 1000),
+            static_cast<long long>(g_aheadPatchUs / 100 % 10), static_cast<unsigned>(g_aheadPatched));
   }
 #endif
   g_expandUs = 0;
   g_overlayUs = 0;
+  g_aheadPatchUs = 0;
+  g_aheadPatched = 0;
   g_glassMatchesFront = err == EPD_DRAW_SUCCESS;
   if (err == EPD_DRAW_SUCCESS) {
     g_deepInk = how == Draw::Gc16All;
@@ -475,6 +544,7 @@ void EpdiyDriver::deepSleep(EpdBus& bus) {
   // Redraw the completed sleep image on every pixel, unless it already was.
   if (g_started && g_glassMatchesFront && !g_deepInk) drawFront(Draw::Gc16All);
   if (!g_started) return;
+  dropAhead();
   xSemaphoreTake(g_powerLock, portMAX_DELAY);
   g_asleep = true;
   powerOffLocked();
@@ -486,6 +556,7 @@ void EpdiyDriver::display(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, R
   (void)prev;
   (void)turnOff;  // the rails are always dropped below
   if (!g_started || !fb) return;
+  dropAhead();
   const int64_t expandStartUs = esp_timer_get_time();
   const uint32_t changed = expandFrame(fb);
   g_expandUs = esp_timer_get_time() - expandStartUs;
@@ -507,12 +578,14 @@ void EpdiyDriver::display(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, R
 
 void EpdiyDriver::copyGrayscaleLsb(EpdBus& bus, const uint8_t* lsb) {
   (void)bus;
+  dropAhead();
   uint8_t* dst = planeBuffer(GrayPlane::Lsb);
   if (dst && lsb) memcpy(dst, lsb, geometry().bufferSize);
 }
 
 void EpdiyDriver::copyGrayscaleMsb(EpdBus& bus, const uint8_t* msb) {
   (void)bus;
+  dropAhead();
   uint8_t* dst = planeBuffer(GrayPlane::Msb);
   if (dst && msb) memcpy(dst, msb, geometry().bufferSize);
 }
@@ -520,6 +593,7 @@ void EpdiyDriver::copyGrayscaleMsb(EpdBus& bus, const uint8_t* msb) {
 void EpdiyDriver::writeGrayscalePlaneStrip(EpdBus& bus, GrayPlane plane, const uint8_t* rows, uint16_t yStart,
                                            uint16_t numRows) {
   (void)bus;
+  dropAhead();
   uint8_t* dst = planeBuffer(plane);
   if (!dst || !rows) return;
   const PanelGeometry geom = geometry();
@@ -580,10 +654,106 @@ void EpdiyDriver::setNextFrameWipe(WipeDirection direction) {
   g_wipeMode = MODE_SPATIAL_WIPE_GL | MODE_SPATIAL_DRIVE_WHITE | (orient << 13);
 }
 
+bool EpdiyDriver::prepareNextFrame(const uint8_t* bw, const uint8_t* lsb, const uint8_t* msb, bool forWipe,
+                                   bool (*stop)(void* context), void* context) {
+  dropAhead();
+  if (!bw || !lsb || !msb || !aheadAllowed()) return false;
+  const PanelGeometry geom = geometry();
+  const uint32_t total = geom.bufferSize;
+  if (!g_aheadBw) g_aheadBw = static_cast<uint8_t*>(heap_caps_malloc(total, MALLOC_CAP_SPIRAM));
+  uint8_t* ownLsb = planeBuffer(GrayPlane::Lsb);
+  uint8_t* ownMsb = planeBuffer(GrayPlane::Msb);
+  g_aheadFront = epd_hl_prepare_begin(&g_hl);
+  if (!g_aheadBw || !ownLsb || !ownMsb || !g_aheadFront) return false;
+  [[maybe_unused]] const int64_t startUs = esp_timer_get_time();
+  // The frame as displayGrayscaleBase() and displayGray() would leave it in
+  // the front buffer, 16 rows at a time so that `stop` is asked often. The
+  // three buffers are kept: the planes where a gray pass has them, the frame
+  // for displayPreparedFrame() to compare with.
+  auto* front = reinterpret_cast<uint32_t*>(g_aheadFront);
+  const uint32_t chunk = 16u * geom.widthBytes;
+  for (uint32_t begin = 0; begin < total; begin += chunk) {
+    if (stop && stop(context)) return false;
+    const uint32_t end = begin + chunk < total ? begin + chunk : total;
+    for (uint32_t i = begin; i < end; ++i) front[i] = composeGroup(bw[i], lsb[i], msb[i], kGrayDark, kGrayLight);
+    memcpy(g_aheadBw + begin, bw + begin, end - begin);
+    memcpy(ownLsb + begin, lsb + begin, end - begin);
+    memcpy(ownMsb + begin, msb + begin, end - begin);
+  }
+  [[maybe_unused]] const int64_t composedUs = esp_timer_get_time();
+  if (!epd_hl_prepare_finish(&g_hl, forWipe, stop, context)) return false;
+  g_aheadReady = true;
+#if FREEINK_EPDIY_FRAME_PARTS_LOG
+  {
+    // compose: the 4-bpp frame from the three buffers. diff: its difference
+    // image. pack: its packed page for the wipe (0 when not packed).
+    int diffUs = 0, packUs = 0;
+    epd_hl_prepare_timing(&diffUs, &packUs);
+    LOG_INF(TAG, "frame ahead ms: compose=%lld diff=%d pack=%d total=%lld",
+            static_cast<long long>((composedUs - startUs) / 1000), diffUs / 1000, packUs / 1000,
+            static_cast<long long>((esp_timer_get_time() - startUs) / 1000));
+  }
+#endif
+  return true;
+}
+
+bool EpdiyDriver::displayPreparedFrame(EpdBus& bus, const uint8_t* fb) {
+  (void)bus;
+  // Left as it is when it cannot be used: the staging that follows drops it.
+  if (!fb || !g_aheadReady || !epd_hl_prepared_ready() || !aheadAllowed()) return false;
+  const int64_t startUs = esp_timer_get_time();
+  const uint32_t total = geometry().bufferSize;
+  // What the host changed in the frame since it was prepared: those 8-pixel
+  // groups are composed again, and EPDiy redoes their part of the difference
+  // image and of the packed page.
+  auto* front = reinterpret_cast<uint32_t*>(g_aheadFront);
+  uint32_t patched = 0;
+  uint32_t i = 0;
+  while (i < total) {
+    if (i + 8 <= total) {
+      uint64_t now, then;
+      memcpy(&now, fb + i, 8);
+      memcpy(&then, g_aheadBw + i, 8);
+      if (now == then) {
+        i += 8;
+        continue;
+      }
+    }
+    if (fb[i] == g_aheadBw[i]) {
+      ++i;
+      continue;
+    }
+    const uint32_t first = i;
+    while (i < total && fb[i] != g_aheadBw[i]) {
+      g_aheadBw[i] = fb[i];
+      front[i] = composeGroup(fb[i], g_lsb[i], g_msb[i], kGrayDark, kGrayLight);
+      ++i;
+    }
+    epd_hl_prepared_touch(&g_hl, static_cast<size_t>(first) * 4, static_cast<size_t>(i - first) * 4);
+    patched += i - first;
+  }
+  g_aheadReady = false;
+  if (!epd_hl_prepared_adopt(&g_hl)) return false;
+  g_aheadPatchUs = esp_timer_get_time() - startUs;
+  g_aheadPatched = patched;
+  g_aheadAdopted = true;
+  // As displayGray() draws a base staged with a Fast fallback.
+  drawFront(Draw::Gc16Reinforced);
+  return true;
+}
+
+void EpdiyDriver::expectFrame() {
+  if (!g_started || !g_prePowerTask) return;
+  g_frameExpected = true;
+  g_prePowerAskedUs = esp_timer_get_time();
+  xTaskNotifyGive(g_prePowerTask);
+}
+
 void EpdiyDriver::displayGrayscaleBase(EpdBus& bus, const uint8_t* fb, RefreshMode fallback, bool turnOff) {
   (void)bus;
   (void)turnOff;
   if (!g_started || !fb) return;
+  dropAhead();
   const int64_t expandStartUs = esp_timer_get_time();
   expandFrame(fb);
   g_expandUs = esp_timer_get_time() - expandStartUs;
@@ -642,6 +812,7 @@ bool EpdiyDriver::displayGray16Image(EpdBus& bus, const uint8_t* levels, bool tu
   (void)bus;
   (void)turnOff;  // the rails are always dropped after a frame
   if (!g_started || !levels) return false;
+  dropAhead();
   // The image has the left pixel in the high nibble; EPDiy in the low one.
   uint8_t* front = epd_hl_get_framebuffer(&g_hl);
   const uint32_t total = geometry().bufferSize * 4;

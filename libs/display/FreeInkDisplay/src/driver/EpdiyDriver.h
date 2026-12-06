@@ -64,6 +64,21 @@ class EpdiyDriver : public PanelDriver {
   // A swept frame whose line feed fails is redrawn plain; after three such
   // frames the wipe stays off until restart.
   void setNextFrameWipe(WipeDirection direction) override;
+  // The next page turn's frame worked out while the host idles: the 4-bpp
+  // frame (base and grays), its difference image against the frame on the
+  // glass and its packed page for the wipe, which together take about 145 ms
+  // of the wait before a page starts to change. displayPreparedFrame() then
+  // compares the frame it is given with the one prepared, redoes the bytes
+  // that differ, and draws. Only for a Fast frame of text (not the picture
+  // tones) on a glass that matches the last frame; anything else returns
+  // false. Costs four frame buffers and one panel buffer of PSRAM (1.77 MB)
+  // from the first prepared frame on.
+  bool prepareNextFrame(const uint8_t* bw, const uint8_t* lsb, const uint8_t* msb, bool forWipe,
+                        bool (*stop)(void* context), void* context) override;
+  bool displayPreparedFrame(EpdBus& bus, const uint8_t* fb) override;
+  // Brings the panel's supply up now, on the task that does so for a staged
+  // gray base; it drops again after half a second without a frame.
+  void expectFrame() override;
 
   // fast drives the changed pixels; otherwise every pixel (as Half).
   bool supportsGray16Image() const override { return true; }

@@ -1276,6 +1276,32 @@ void FreeInkDisplay::setNextFrameWipe(const WipeDirection direction) {
   _driver->setNextFrameWipe(internal);
 }
 
+bool FreeInkDisplay::prepareNextFrame(const uint8_t* bw, const uint8_t* lsb, const uint8_t* msb, const bool forWipe,
+                                      bool (*stop)(void* context), void* context) {
+  // The prepared frame stands for an Overlay gray pass on a Fast base, which
+  // inverted output and a pending polarity change do not get.
+  if (!_driver || !bw || !lsb || !msb || _inverted || _inversionDirty || _refreshPending) return false;
+  DisplayPmLock pmLock;
+  return _driver->prepareNextFrame(bw, lsb, msb, forWipe, stop, context);
+}
+
+bool FreeInkDisplay::displayPreparedFrame() {
+  if (!_driver || !frameBuffer || _inverted || _inversionDirty) return false;
+  // As displayGrayscaleBase() begins; the caller's usual path repeats it.
+  cancelGrayscalePass();
+  DisplayPmLock pmLock;
+  syncPendingAsync();
+  if (!_driver->displayPreparedFrame(_bus, frameBuffer)) return false;
+  _grayPassFailed = false;
+  _shadowValid = false;
+  _redRamSynced = false;
+  return true;
+}
+
+void FreeInkDisplay::expectFrame() {
+  if (_driver) _driver->expectFrame();
+}
+
 void FreeInkDisplay::setRefreshIdleHook(void (*hook)(void* ctx), void* ctx) {
   if (_driver) _driver->setRefreshIdleHook(hook, ctx);
 }

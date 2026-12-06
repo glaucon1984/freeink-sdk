@@ -326,6 +326,21 @@ class FreeInkDisplay {
   // frame-buffer coordinates (see PanelDriver::setNextFrameWipe). Ignored by
   // drivers without a wipe.
   void setNextFrameWipe(WipeDirection direction);
+  // A frame prepared ahead (see PanelDriver::prepareNextFrame): `bw` as the
+  // frame buffer would hold the next frame, `lsb` and `msb` its gray planes.
+  // Returns true when the driver has it ready; false on drivers without this,
+  // with inverted output, and when `stop` ended the work.
+  bool prepareNextFrame(const uint8_t* bw, const uint8_t* lsb, const uint8_t* msb, bool forWipe,
+                        bool (*stop)(void* context), void* context);
+  // Shows the frame buffer through the prepared frame, in place of
+  // displayGrayscaleBase(FAST_REFRESH), copyGrayscaleBuffers() and
+  // displayGrayBuffer(). The frame buffer may differ from the prepared `bw`;
+  // the planes are the prepared ones. Returns false, with nothing drawn, when
+  // there is no prepared frame to use: show the frame with those three calls.
+  bool displayPreparedFrame();
+  // A frame will be asked for shortly (see PanelDriver::expectFrame). Safe
+  // from any task.
+  void expectFrame();
   // One-shot work to run while the next display call's page-turn waveform
   // drives the panel; it lasts for that one call. It must not touch the
   // display or write its frame buffer, and runs with the caller's locks held

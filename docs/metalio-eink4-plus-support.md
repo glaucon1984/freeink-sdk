@@ -167,7 +167,54 @@ measured on one Metalio E-Ink4-Plus.
 `-DFREEINK_EPDIY_FRAME_PARTS_LOG=1` adds a second log line per frame, `frame
 parts ms:`, with the time spent expanding the frame, overlaying the greys,
 building the difference image, on the phases, and copying the front buffer,
-and with how long the early power-up waited to start and took.
+and with how long the early power-up waited to start and took. It ends with
+`ahead=` (1 for a frame prepared ahead, see below), `patch=` (milliseconds spent
+comparing that frame with the one given and redoing what differed) and `groups=`
+(how many 8-pixel groups were redone). Preparing a frame ahead writes a line of
+its own, `frame ahead ms:`.
+
+### A frame prepared ahead
+
+Between a host asking for a page of text and the panel starting to change, the
+driver expands the frame to 4 bpp, paints the grey planes over it, compares it
+with the frame on the glass and, for a wipe, packs it. On the device this was
+measured on that took about 145 ms. A host that knows its next frame before it
+is asked for can have that done while it idles.
+
+- `prepareNextFrame(bw, lsb, msb, forWipe, stop, context)` takes the next frame
+  as `display()` would get it and the two planes of the grey pass that would
+  follow, and works out the front buffer, its difference image against the
+  frame on the glass and, with `forWipe`, the packed page. It takes about
+  180 ms. `stop` is called every 16 rows and ends the work when it returns
+  true. The three buffers are copied; the caller may reuse them.
+- `displayPreparedFrame()` then stands for `displayGrayscaleBase(FAST_REFRESH)`,
+  the plane copies and `displayGrayBuffer()`. The frame buffer may differ from
+  the `bw` that was prepared, because a host draws its status bar at the last
+  moment: the driver compares the two and redoes only the 8-pixel groups that
+  differ, about 6 ms for a status bar. The planes are the prepared ones. It
+  returns false, with nothing staged or drawn, when there is no prepared frame
+  it can use; the host then makes the three calls as before.
+- `expectFrame()` starts the early power-up above at once, from any task. A
+  host calls it when it knows a frame will follow within a few tens of
+  milliseconds; with a prepared frame nothing else is left to overlap the
+  rails' 38 ms with. Without a frame they drop after 500 ms.
+
+The frame that reaches the glass is the one the three calls would have drawn:
+the same front buffer, difference image and set of level pairs, so the same
+phases. This was compared on a PC, byte for byte, for frames prepared from one
+page and shown as another. The set of pairs is kept as counts, so it stays
+exact when the redone pixels remove a pair; the packed page keeps the pair
+numbering it was made with and is dropped, and made again in the draw, only if
+a redone pixel brings a pair it has no number for.
+
+The prepared frame is for a Fast frame of text (not the picture tones) on a
+glass that matches the last frame drawn. Any other frame, drawn or staged, and
+any plane upload drops it. It costs four frame buffers and one panel buffer of
+PSRAM, 1.77 MB, from the first prepared frame on.
+
+Measured on one Metalio E-Ink4-Plus with a reader that draws its next page
+ahead: from the page turn being decided to the frame's first phase took a
+median of 51 ms over 19 turns, where the three calls took 207 ms.
 
 ### Page-turn wipe
 

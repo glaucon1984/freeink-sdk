@@ -263,6 +263,43 @@ class PanelDriver {
   // exactly as without the wipe, only later along the sweep, so the frame
   // takes a little longer. Default: ignored.
   virtual void setNextFrameWipe(WipeDirection direction) { (void)direction; }
+  // A frame prepared ahead. A host that knows its next frame before it is
+  // asked for (a reader that has drawn the following page) hands it over while
+  // it idles: `bw` is the frame as display() takes it, `lsb` and `msb` are the
+  // planes of the gray pass that would follow, each a whole panel buffer. A
+  // driver that takes it does, now, the work it would otherwise do between the
+  // host asking for the frame and the panel starting to change. `forWipe`:
+  // the frame will be asked for with setNextFrameWipe(). `stop`, when not
+  // null, is called often during the work; if it returns true the work ends
+  // and nothing is prepared. The buffers are not needed after the call.
+  // Returns true when the frame is ready for displayPreparedFrame(). Any other
+  // frame, and any staging of one, drops it. Default: not supported.
+  virtual bool prepareNextFrame(const uint8_t* bw, const uint8_t* lsb, const uint8_t* msb, bool forWipe,
+                                bool (*stop)(void* context), void* context) {
+    (void)bw;
+    (void)lsb;
+    (void)msb;
+    (void)forWipe;
+    (void)stop;
+    (void)context;
+    return false;
+  }
+  // Shows the frame prepareNextFrame() prepared, as displayGrayscaleBase(),
+  // the two plane copies and displayGray() would with a Fast base. `fb` is the
+  // frame as it is to be shown now: it may differ from the prepared `bw`
+  // (a status bar drawn at the last moment), and the driver redoes the pixels
+  // that do. The planes are the prepared ones. Returns false, with nothing
+  // staged or drawn, when no prepared frame can be used: the host then shows
+  // the frame the usual way.
+  virtual bool displayPreparedFrame(EpdBus& bus, const uint8_t* fb) {
+    (void)bus;
+    (void)fb;
+    return false;
+  }
+  // A frame will be asked for within a few tens of milliseconds: a driver that
+  // needs time before it can drive the panel (a supply to bring up) may start
+  // now. Safe from any task. If no frame follows, the driver undoes it.
+  virtual void expectFrame() {}
   // One-shot host work to run while a page-turn waveform drives the panel,
   // when the CPU would otherwise only poll BUSY. The hook lasts for exactly one
   // display call: set it right before display() or displayGray(); a driver
