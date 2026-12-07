@@ -27,5 +27,15 @@ const EpdBoardDefinition& epdBoard();
 // True after the last epd_poweron() brought the TPS65185 rails up.
 bool panelPowerGood();
 
+// True if XSTL was last parked low (the radio was on at the last panel
+// power-off), or the radio was on before a restart: the next power-up, or the
+// current one, followed it (MetalioPlusPanelIdle.h). And whether
+// setRadioActive() last said on.
+bool xstlHeldLowAtPowerUp();
+bool radioActive();
+// For EPDiy's driver, once a frame has been drawn that clears what frames drawn
+// while the radio was on left.
+void radioTracesCleared();
+
 }  // namespace metalioplus
 }  // namespace freeink

@@ -1,9 +1,14 @@
 #include "MetalioPlusEpdBoard.h"
 
+#include <MetalioPlusPanelIdle.h>
+
+#include <atomic>
+
 #include <Arduino.h>
 #include <I2cBusLock.h>
 #include <Wire.h>
 #include <driver/gpio.h>
+#include <esp_attr.h>
 #include <esp_log.h>
 #include <esp_rom_sys.h>
 
@@ -123,6 +128,23 @@ void driveLow(gpio_num_t pin) {
   gpio_set_level(pin, 0);
 }
 
+// Set by setRadioActive(): hold XSTL low, not high, while the panel is off.
+std::atomic<bool> radioOn{false};
+// The level XSTL was last parked at was low; boardInit() sets it from
+// radioMarker for the first power-up after a restart.
+std::atomic<bool> parkedLow{false};
+
+// Set while the radio has been on and its traces not yet cleared
+// (radioTracesCleared()). Kept through a restart: a Wi-Fi screen that restarts
+// the reader on its way out (silentRestart) would otherwise leave them on the
+// first frame after it.
+constexpr uint32_t RADIO_MARKER = 0x58535431;  // "XST1"
+RTC_NOINIT_ATTR uint32_t radioMarker;
+
+// Whether epd_lcd_init() has run (and epd_lcd_deinit() not since), so the
+// XSTL park and reattach below know which pin is XSTL.
+bool lcdBusStarted = false;
+
 void startLcdBus() {
   const EpdDisplay_t* display = epd_get_display();
   lcd_bus_config_t bus = {};
@@ -145,10 +167,14 @@ void startLcdBus() {
       .white_border_pixels = 0,
   };
   epd_lcd_init(&config, display->width, display->height);
+  lcdBusStarted = true;
 }
 
 void boardInit(uint32_t rowWidth) {
   (void)rowWidth;
+  // The radio was on before a restart (radioMarker): its traces are still on
+  // the glass, and EPDiy's driver clears them as after radioTracesCleared().
+  parkedLow.store(radioMarker == RADIO_MARKER, std::memory_order_relaxed);
   // Holds latched for deep sleep survive a CPU reset and would pin the bus low.
   for (gpio_num_t pin : BUS_PINS) gpio_hold_dis(pin);
 
@@ -165,6 +191,9 @@ void boardInit(uint32_t rowWidth) {
 void boardSetCtrl(epd_ctrl_state_t* state, const epd_ctrl_state_t* const mask) {
   if (mask->ep_output_enable) gpio_set_level(PIN_XOE, state->ep_output_enable ? 1 : 0);
   if (mask->ep_mode) gpio_set_level(PIN_MODE, state->ep_mode ? 1 : 0);
+  // SPV (gate start) follows the request, so it is low while the panel is
+  // off, as in the vendor firmware (v2.0.86); EPDiy only raises it.
+  if (mask->ep_stv) gpio_set_level(PIN_SPV, state->ep_stv ? 1 : 0);
   if (mask->ep_output_enable || mask->ep_mode || mask->ep_stv) writeTpsLines();
 }
 
@@ -181,6 +210,16 @@ void boardPowerOff(epd_ctrl_state_t* state) {
   delay(1);
   tpsWakeup = false;
   boardSetCtrl(state, &mask);
+  // XSTL (source start) taken off LCD DE while the panel is off: low while the
+  // radio is on, which stops the picture darkening, otherwise high, the level
+  // DE idles at, so page-turn wipes stay clean (MetalioPlusPanelIdle.h). Only
+  // once the TPS65185 is asleep; powerOnOnce() gives it back before the rails
+  // come up.
+  if (lcdBusStarted) {
+    const bool low = radioOn.load(std::memory_order_relaxed);
+    epd_lcd_park_start_pulse(low ? 0 : 1);
+    parkedLow.store(low, std::memory_order_relaxed);
+  }
   tpsOk = false;
 }
 
@@ -190,6 +229,8 @@ bool powerOnOnce(epd_ctrl_state_t* state) {
   state->ep_output_enable = false;
   state->ep_stv = true;
   state->ep_mode = false;
+  // XSTL back on LCD DE (boardPowerOff parked it), before any rail comes up.
+  if (lcdBusStarted) epd_lcd_attach_start_pulse();
 
   // WAKEUP high with PWRUP low puts the TPS65185 in standby, where I2C works.
   tpsWakeup = true;
@@ -267,6 +308,7 @@ void boardDeinit() {
   gpio_set_level(PIN_XOE, 0);
   gpio_set_level(PIN_MODE, 0);
   epd_lcd_deinit();
+  lcdBusStarted = false;
   tpsVcomCtrl = false;
   tpsPwrup = false;
   tpsWakeup = false;
@@ -307,6 +349,17 @@ bool setPanelVcomMv(int mv) {
 }
 
 int panelVcomMv() { return vcomMv; }
+
+void setRadioActive(bool active) {
+  radioOn.store(active, std::memory_order_relaxed);
+  if (active) radioMarker = RADIO_MARKER;
+}
+
+void radioTracesCleared() { radioMarker = 0; }
+
+bool radioActive() { return radioOn.load(std::memory_order_relaxed); }
+
+bool xstlHeldLowAtPowerUp() { return parkedLow.load(std::memory_order_relaxed); }
 
 }  // namespace metalioplus
 }  // namespace freeink

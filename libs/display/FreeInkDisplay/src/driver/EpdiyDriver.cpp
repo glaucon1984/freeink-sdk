@@ -58,6 +58,9 @@ bool g_resyncPending = false;
 // pixels that stay white. So the first frame after begin() drives every pixel
 // whatever the wake reason; skipInitialResync() does not cancel it.
 bool g_firstFrameAllPixels = false;
+// settleAfterRadio() asked for a full GC16 pass: it wins over the first
+// frame's own choice, which from a calibrated table leaves white alone.
+bool g_radioClearPending = false;
 // False after a failed draw: the glass then differs from the front buffer, so
 // an unchanged next frame must still be drawn.
 bool g_glassMatchesFront = false;
@@ -102,6 +105,29 @@ constexpr uint64_t kPrePowerLimitUs = 500 * 1000ULL;
 TaskHandle_t g_prePowerTask = nullptr;
 // Set by deepSleep(): nothing powers the panel after it.
 bool g_asleep = false;
+
+// While Wi-Fi runs the board holds XSTL low with the panel off, and frames
+// drawn after such a power-up leave traces (MetalioPlusPanelIdle.h). The first
+// frame once the radio is off (also after a restart from a Wi-Fi screen)
+// therefore follows a power cycle with nothing drawn, which parks XSTL high,
+// and is a full GC16 pass over every pixel to clear the traces.
+void settleAfterRadio() {
+  if (!metalioplus::xstlHeldLowAtPowerUp() || metalioplus::radioActive()) return;
+  xSemaphoreTake(g_powerLock, portMAX_DELAY);
+  if (metalioplus::xstlHeldLowAtPowerUp() && !metalioplus::radioActive() && !g_asleep) {
+    if (g_powered) {
+      powerOffLocked();
+    } else {
+      epd_poweron();
+      epd_poweroff();
+    }
+    g_resyncPending = true;
+    g_radioClearPending = true;
+    metalioplus::radioTracesCleared();
+    LOG_INF(TAG, "panel power cycled after Wi-Fi; next frame drives every pixel");
+  }
+  xSemaphoreGive(g_powerLock);
+}
 // For the frame parts line: when the early power-up was asked for, how long
 // the task took to start on it, and how long the power-up itself took.
 int64_t g_prePowerAskedUs = 0;
@@ -556,6 +582,7 @@ void EpdiyDriver::display(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, R
   (void)prev;
   (void)turnOff;  // the rails are always dropped below
   if (!g_started || !fb) return;
+  settleAfterRadio();
   dropAhead();
   const int64_t expandStartUs = esp_timer_get_time();
   const uint32_t changed = expandFrame(fb);
@@ -564,6 +591,7 @@ void EpdiyDriver::display(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, R
   // Full and Half drive every pixel; driving only the changed ones left traces
   // of earlier frames.
   Draw how = mode == RefreshMode::Fast ? Draw::Gc16Reinforced : Draw::Gc16All;
+  g_radioClearPending = false;  // Gc16All below, as for any resync
   if (g_firstFrameAllPixels || g_resyncPending) {
     how = Draw::Gc16All;
   } else if (mode == RefreshMode::Fast && changed == 0 && g_glassMatchesFront) {
@@ -619,6 +647,7 @@ void EpdiyDriver::displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, cons
   Draw how = Draw::Gc16Reinforced;
   if (g_basePending) {
     if (g_baseMode != RefreshMode::Fast || g_firstFrameAllPixels || g_resyncPending) how = Draw::Gc16All;
+    g_radioClearPending = false;
     g_resyncPending = false;
     g_firstFrameAllPixels = false;
     g_basePending = false;
@@ -699,6 +728,7 @@ bool EpdiyDriver::prepareNextFrame(const uint8_t* bw, const uint8_t* lsb, const 
 
 bool EpdiyDriver::displayPreparedFrame(EpdBus& bus, const uint8_t* fb) {
   (void)bus;
+  if (g_started) settleAfterRadio();
   // Left as it is when it cannot be used: the staging that follows drops it.
   if (!fb || !g_aheadReady || !epd_hl_prepared_ready() || !aheadAllowed()) return false;
   const int64_t startUs = esp_timer_get_time();
@@ -753,6 +783,7 @@ void EpdiyDriver::displayGrayscaleBase(EpdBus& bus, const uint8_t* fb, RefreshMo
   (void)bus;
   (void)turnOff;
   if (!g_started || !fb) return;
+  settleAfterRadio();
   dropAhead();
   const int64_t expandStartUs = esp_timer_get_time();
   expandFrame(fb);
@@ -812,6 +843,7 @@ bool EpdiyDriver::displayGray16Image(EpdBus& bus, const uint8_t* levels, bool tu
   (void)bus;
   (void)turnOff;  // the rails are always dropped after a frame
   if (!g_started || !levels) return false;
+  settleAfterRadio();
   dropAhead();
   // The image has the left pixel in the high nibble; EPDiy in the low one.
   uint8_t* front = epd_hl_get_framebuffer(&g_hl);
@@ -842,7 +874,12 @@ bool EpdiyDriver::displayGray16Image(EpdBus& bus, const uint8_t* levels, bool tu
   // With the calibration table a clean (not fast) image is drawn from a
   // cleared screen, so its levels are the table's own.
   Draw how = g_tuned ? (fast ? Draw::Tuned : Draw::TunedClean) : (fast ? Draw::Gc16Reinforced : Draw::Gc16All);
-  if (g_firstFrameAllPixels) {
+  if (g_radioClearPending) {
+    how = Draw::Gc16All;
+    g_radioClearPending = false;
+    g_resyncPending = false;
+    g_firstFrameAllPixels = false;
+  } else if (g_firstFrameAllPixels) {
     how = g_tuned ? Draw::TunedClean : Draw::Gc16All;
     g_resyncPending = false;
     g_firstFrameAllPixels = false;
