@@ -77,6 +77,20 @@ RefreshMode g_baseMode = RefreshMode::Fast;
 #define FREEINK_EPDIY_POWER_HOLD_MS 1000
 #endif
 constexpr uint64_t kPowerHoldUs = FREEINK_EPDIY_POWER_HOLD_MS * 1000ULL;
+
+// The calibration table tops up white that stays white and black that stays
+// black at every frame. A screen redrawn about twice a second for minutes (a
+// download's progress) then gets seconds of drive in one direction with
+// nothing the other way, which leaves charge in the panel. With this set, a
+// fast calibrated frame tops up only when the last top-up ended at least this
+// long ago; in between it uses the table without the top-up. 0 tops up at
+// every frame.
+#ifndef FREEINK_EPDIY_TUNED_TOPUP_GAP_MS
+#define FREEINK_EPDIY_TUNED_TOPUP_GAP_MS 0
+#endif
+constexpr int64_t kTopUpGapUs = FREEINK_EPDIY_TUNED_TOPUP_GAP_MS * 1000LL;
+// When the last frame that topped up unchanged pixels ended, or 0.
+int64_t g_lastTopUpUs = 0;
 bool g_powered = false;
 // When the rails came up ahead of a frame (prePowerTask), or 0.
 int64_t g_prePoweredUs = 0;
@@ -382,8 +396,23 @@ void drawFront(Draw how) {
   const bool startAligned = how == Draw::Gc16Reinforced && fast && fastStart && !g_pictureTones;
   if (startAligned) waveform = fastStart;
 #ifdef MY_WAVEFORM_HAS_TUNED
-  if ((how == Draw::Tuned || how == Draw::TunedClean || how == Draw::TunedCleanFromFront) && my_waveform_tuned())
+  // The calibration table, and whether this frame leaves out its top-up of
+  // unchanged white and black (kTopUpGapUs). The clean draws keep it: they
+  // drive every pixel from a cleared screen.
+  bool tunedTable = false;
+  bool withoutTopUp = false;
+  if ((how == Draw::Tuned || how == Draw::TunedClean || how == Draw::TunedCleanFromFront) && my_waveform_tuned()) {
     waveform = my_waveform_tuned();
+    tunedTable = true;
+    if (how == Draw::Tuned && kTopUpGapUs > 0 && g_lastTopUpUs != 0 && startUs - g_lastTopUpUs < kTopUpGapUs &&
+        my_waveform_tuned_plain()) {
+      waveform = my_waveform_tuned_plain();
+      withoutTopUp = true;
+    }
+  }
+#else
+  const bool tunedTable = false;
+  const bool withoutTopUp = false;
 #endif
   epd_hl_waveform(&g_hl, waveform);
   // Only the trimmed table's Fast frame is swept.
@@ -449,7 +478,7 @@ void drawFront(Draw how) {
     err = run();
   }
   adopted = false;
-  const int64_t drawnUs = esp_timer_get_time();
+  int64_t drawnUs = esp_timer_get_time();
   if (err & EPD_DRAW_EMPTY_LINE_QUEUE) {
     // A line-stream fault aborts the waveform partway, leaving pixels half
     // driven. EPDiy only records a frame as drawn when it succeeds, so running
@@ -458,7 +487,9 @@ void drawFront(Draw how) {
     err = run();
     // Still failing: drive every pixel on the next frame.
     if (err != EPD_DRAW_SUCCESS) g_resyncPending = true;
+    drawnUs = esp_timer_get_time();
   }
+  if (tunedTable && !withoutTopUp && err == EPD_DRAW_SUCCESS) g_lastTopUpUs = drawnUs;
   // The rails drop kPowerHoldUs after the last frame (see kPowerHoldUs).
   if (kPowerHoldUs == 0) {
     powerOffLocked();
@@ -480,7 +511,8 @@ void drawFront(Draw how) {
   LOG_INF(TAG,
           "%s frame: %lld ms (power on %lld, early %lld, waveform %lld) waveform=%s skipped=%d+%d wipe=%d "
           "phase=%d(%d-%d) row=%d.%d result=0x%x",
-          kDrawNames[static_cast<uint8_t>(how)], static_cast<long long>((endUs - startUs) / 1000),
+          withoutTopUp ? "tuned no top-up" : kDrawNames[static_cast<uint8_t>(how)],
+          static_cast<long long>((endUs - startUs) / 1000),
           static_cast<long long>((poweredUs - startUs) / 1000), static_cast<long long>(earlyUs / 1000),
           static_cast<long long>((drawnUs - poweredUs) / 1000),
           startAligned ? "start" : how == Draw::Gc16Reinforced && fast ? "trimmed" : "full", epd_last_leading_skip(),

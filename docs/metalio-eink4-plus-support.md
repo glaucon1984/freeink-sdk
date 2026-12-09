@@ -262,7 +262,13 @@ the white frames one that stays white gets, and its third the timing: 0 draws
 new ink only after old ink has cleared, nonzero draws a pixel that was white
 while the others clear, the two ending together. Freshly driven white is brighter
 than white left alone, so without a top-up the areas a screen change clears
-stand out against the rest. With the table in use a changed pixel is cleared
+stand out against the rest. The top-up is drive in one direction only, though:
+a screen redrawn about twice a second for minutes (a download's progress bar)
+left the panel dark and then ghosted for a while. Built with
+`FREEINK_EPDIY_TUNED_TOPUP_GAP_MS` set (10000 on the one consumer that uses
+it), a fast frame tops up only when the last top-up ended at least that long
+ago, and uses a copy of the table without the top-up in between; 0, the
+default, tops up at every frame. With the table in use a changed pixel is cleared
 to white and then driven to its level and unchanged grays are not driven, so each level's
 appearance depends on its own numbers alone. With nonzero timing, a gray turning
 black (level 15) is the exception: it is driven black directly, ending with the

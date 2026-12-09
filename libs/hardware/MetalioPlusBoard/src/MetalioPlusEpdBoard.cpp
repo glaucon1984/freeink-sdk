@@ -128,6 +128,13 @@ void driveLow(gpio_num_t pin) {
   gpio_set_level(pin, 0);
 }
 
+// 1: XSTL is held low while the panel is off with the radio on, and the first
+// frame after the radio is drawn over every pixel (eink4plus.17). 0: the radio
+// changes nothing; XSTL is always parked high, the level LCD DE idles at.
+#ifndef FREEINK_METALIOPLUS_XSTL_LOW_WITH_RADIO
+#define FREEINK_METALIOPLUS_XSTL_LOW_WITH_RADIO 1
+#endif
+
 // Set by setRadioActive(): hold XSTL low, not high, while the panel is off.
 std::atomic<bool> radioOn{false};
 // The level XSTL was last parked at was low; boardInit() sets it from
@@ -174,7 +181,7 @@ void boardInit(uint32_t rowWidth) {
   (void)rowWidth;
   // The radio was on before a restart (radioMarker): its traces are still on
   // the glass, and EPDiy's driver clears them as after radioTracesCleared().
-  parkedLow.store(radioMarker == RADIO_MARKER, std::memory_order_relaxed);
+  parkedLow.store(FREEINK_METALIOPLUS_XSTL_LOW_WITH_RADIO && radioMarker == RADIO_MARKER, std::memory_order_relaxed);
   // Holds latched for deep sleep survive a CPU reset and would pin the bus low.
   for (gpio_num_t pin : BUS_PINS) gpio_hold_dis(pin);
 
@@ -351,6 +358,7 @@ bool setPanelVcomMv(int mv) {
 int panelVcomMv() { return vcomMv; }
 
 void setRadioActive(bool active) {
+  if (!FREEINK_METALIOPLUS_XSTL_LOW_WITH_RADIO) return;
   radioOn.store(active, std::memory_order_relaxed);
   if (active) radioMarker = RADIO_MARKER;
 }

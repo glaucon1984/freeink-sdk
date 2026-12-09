@@ -4,20 +4,25 @@
 // the panel is powered off. No EPDiy headers here, so a consumer can include
 // this alone.
 //
-// The display controller leaves XSTL high between frames. With the radio busy
-// a still picture then darkened within seconds; held low while the panel is
-// off, as the vendor firmware does from v2.0.86, it does not. Held low, though,
-// the first frame after the next power-up comes out wrong, and a page-turn
-// wipe (which drives only the pixels it believes changed) keeps the damage
-// until a full refresh. So it is held low only while the radio is on, and the
-// first frame once it is off (EpdiyDriver's settleAfterRadio) follows a power
-// cycle that parks it high and is drawn over every pixel.
+// The display controller leaves XSTL high between frames. On a consumer whose
+// Wi-Fi screens redrew about twice a second for minutes, the picture darkened
+// during a radio session; held low while the panel is off, as the vendor
+// firmware did in v2.0.86 only, it did not. Held low, though, the first frame
+// after the next power-up comes out wrong, and a page-turn wipe (which drives
+// only the pixels it believes changed) keeps the damage until a full refresh.
+// So it is held low only while the radio is on, and the first frame once it is
+// off (EpdiyDriver's settleAfterRadio) follows a power cycle that parks it high
+// and is drawn over every pixel. A faint image of the radio's screens still
+// showed for about 20 s after a long session.
 //
-// Known limit (eink4plus.17): after a long radio session, such as a font
-// download, a faint image of the Wi-Fi screens stays for about 20 s whatever
-// is drawn; four black/white flashes did not clear it any sooner. It looks like
-// charge left in the panel, so the cause is likely the radio itself (modem
-// sleep is off on this board, see src/main.cpp).
+// The darkening turned out to come from the redraws, not the radio: every fast
+// frame of the calibration table topped up the pixels that did not change
+// (FREEINK_EPDIY_TUNED_TOPUP_GAP_MS in EpdiyDriver.cpp limits that). With the
+// top-up limited, nothing darkens with XSTL left high, and the vendor dropped
+// the step again in v2.0.89. A consumer that limits the top-up can build with
+// FREEINK_METALIOPLUS_XSTL_LOW_WITH_RADIO=0: XSTL is then always parked high
+// and setRadioActive() does nothing. The default, 1, keeps the behaviour
+// described above.
 
 namespace freeink {
 namespace metalioplus {
