@@ -217,6 +217,10 @@ class InputManager {
   // True while Metalio touch needs sampling (IRQ, held contact or Plus confirmation).
   // Idle loops should keep polling while this is set; it does not accept a tap.
   bool touchContactPending() const;
+  // Pressed keys of the Metalio E-Ink 4 Plus's I/O expander as set bits
+  // (metalioplus::PIN_VOLUME_UP etc.): the sampler task's mirror while
+  // buffered touch runs, a direct read otherwise. 0 on every other board.
+  uint16_t plusExpanderKeys() const;
   // True on the press edge of the GT911 capacitive home key (controllers
   // without one never report it). Cleared each #update().
   bool wasHomeKeyPressed() const;
@@ -411,6 +415,16 @@ class InputManager {
   std::atomic<bool> touchQueueOverflow{false};
   std::atomic<uint32_t> touchGeneration{0};
   std::atomic<uint32_t> lastCapturedContactAt{0};
+  // The Plus's expander keys (pressed-bits mask, 0 = none), mirrored by the
+  // touch sampler task every PLUS_KEY_POLL_MS (FreeInk 52a2f13). update() and
+  // the power-key query read this instead of the I2C bus, so a stalled
+  // transfer cannot block input routing; the direct read remains the fallback
+  // when no sampler runs. FreeInk polls every 50 ms; 20 ms is how fresh a
+  // direct read was (readPressedKeys() keeps a sample that long), so a key
+  // that acts as it goes down acts no later than before.
+  std::atomic<uint16_t> polledPlusKeys{0};
+  uint32_t plusKeysPolledAt = 0;
+  static constexpr uint32_t PLUS_KEY_POLL_MS = 20;
   uint32_t bufferedTouchAt = 0;
   bool bufferedTouchWaitRelease = false;
   uint32_t bufferedTouchWaitSince = 0;
@@ -418,6 +432,7 @@ class InputManager {
   uint8_t bufferedPageButtons = 0;
   static void bufferedTouchTask(void* self);
   void captureTouchSample();
+  void pollPlusExpanderKeys();
   uint8_t serviceBufferedTouch();
 #endif
   void processCst816s(unsigned long now, const uint8_t* data, bool ok);

@@ -29,6 +29,14 @@
 #if FREEINK_TOUCH_GT911 && FREEINK_GT911_INT_WAKE
 #include <Logging.h>
 #endif
+// Set to 1 to log every read of the Metalio E-Ink 4 Plus's key expander that
+// the bus held for 20 ms or longer (see pollPlusExpanderKeys()).
+#ifndef FREEINK_METALIOPLUS_KEY_POLL_TIMING
+#define FREEINK_METALIOPLUS_KEY_POLL_TIMING 0
+#endif
+#if FREEINK_METALIOPLUS_KEY_POLL_TIMING
+#include <Logging.h>
+#endif
 #endif
 #if FREEINK_DEVICE_PAPERMONO
 #include <PaperMonoBoard.h>
@@ -365,6 +373,10 @@ bool InputManager::beginBufferedTouch() {
   bufferedTouchWaitRelease = false;
   bufferedTouchAt = millis();
   lastCapturedContactAt = bufferedTouchAt;
+  // The mirror answers from here on: fill it before anyone asks, so a power
+  // key held through start-up is seen on the first query.
+  pollPlusExpanderKeys();
+  plusKeysPolledAt = bufferedTouchAt;
   touchWorkerRunning = true;
   // SDK owns the queue and task until endBufferedTouch(); no hot-path allocations.
   if (xTaskCreate(bufferedTouchTask, "fi_touch", 4096, this, 2, nullptr) != pdPASS) {
@@ -425,6 +437,15 @@ void InputManager::bufferedTouchTask(void* arg) {
   auto* self = static_cast<InputManager*>(arg);
   while (!self->touchWorkerStop.load()) {
     self->captureTouchSample();
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+    // The Plus's expander keys ride this task so the main loop never reads the
+    // bus (a stalled I2C transfer must not block input routing).
+    const uint32_t now = millis();
+    if (static_cast<int32_t>(now - self->plusKeysPolledAt) >= static_cast<int32_t>(InputManager::PLUS_KEY_POLL_MS)) {
+      self->plusKeysPolledAt = now;
+      self->pollPlusExpanderKeys();
+    }
+#endif
     vTaskDelay(pdMS_TO_TICKS(10));
   }
   self->touchWorkerRunning = false;
@@ -438,6 +459,24 @@ void InputManager::captureTouchSample() {
   sample.atMs = millis();
   if (sample.ok && (sample.data[0] & 0x0F)) lastCapturedContactAt = sample.atMs;
   if (xQueueSend(touchQueue, &sample, 0) != pdTRUE) touchQueueOverflow = true;
+}
+
+// Samples the Plus's expander keys on the sampler task. readPressedKeys() keeps
+// its own stale-sample hold, so a transient read failure holds the last keys
+// briefly instead of dropping a held button.
+void InputManager::pollPlusExpanderKeys() {
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+  if (!BoardConfig::isMetalioEInk4Plus()) return;
+#if FREEINK_METALIOPLUS_KEY_POLL_TIMING
+  const uint32_t startedAt = millis();
+#endif
+  polledPlusKeys.store(freeink::metalioplus::readPressedKeys());
+#if FREEINK_METALIOPLUS_KEY_POLL_TIMING
+  // How long the bus held the read: this wait used to be the main loop's.
+  const uint32_t tookMs = millis() - startedAt;
+  if (tookMs >= 20) LOG_INF("INPUT", "Plus key read: %lu ms", static_cast<unsigned long>(tookMs));
+#endif
+#endif
 }
 
 uint8_t InputManager::serviceBufferedTouch() {
@@ -604,7 +643,7 @@ uint8_t InputManager::getDigitalState() const {
 #endif
 #if FREEINK_DEVICE_METALIO_EINK4_PLUS
   if (BoardConfig::isMetalioEInk4Plus()) {
-    const uint16_t keys = freeink::metalioplus::readPressedKeys();
+    const uint16_t keys = plusExpanderKeys();
     if (keys & (1u << freeink::metalioplus::PIN_VOLUME_UP)) state |= (1 << BTN_UP);
     if (keys & (1u << freeink::metalioplus::PIN_VOLUME_DOWN)) state |= (1 << BTN_DOWN);
   }
@@ -863,11 +902,24 @@ void InputManager::updateToggleSwitch(const unsigned long now) {
 
 bool InputManager::isPressed(const uint8_t buttonIndex) const { return currentState & (1 << buttonIndex); }
 
+uint16_t InputManager::plusExpanderKeys() const {
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+  if (!BoardConfig::isMetalioEInk4Plus()) return 0;
+#if FREEINK_TOUCH_CST816S
+  // The sampler task mirrors the keys; read the bus only without a sampler.
+  if (touchQueue) return polledPlusKeys.load();
+#endif
+  return freeink::metalioplus::readPressedKeys();
+#else
+  return 0;
+#endif
+}
+
 bool InputManager::isPowerButtonPhysicallyPressed() const {
 #if FREEINK_DEVICE_METALIO_EINK4_PLUS
   // The Plus's power key is an expander input, not a GPIO.
   if (BoardConfig::isMetalioEInk4Plus()) {
-    return freeink::metalioplus::readPressedKeys() & (1u << freeink::metalioplus::PIN_POWER_KEY);
+    return plusExpanderKeys() & (1u << freeink::metalioplus::PIN_POWER_KEY);
   }
 #endif
   const int8_t pin = BoardConfig::ACTIVE.input.power;
