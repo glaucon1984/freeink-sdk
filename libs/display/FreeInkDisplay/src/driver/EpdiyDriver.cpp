@@ -341,6 +341,19 @@ uint32_t takeWipe() {
   return mode;
 }
 
+// A Fast black-and-white frame that changes at most this share of the panel's
+// 8-pixel groups is driven with the short black/white table on the changed
+// pixels alone (FreeInk 1415afb): a move in a list or a key press then takes
+// about half the time of a pass over the whole panel. Larger changes keep the
+// whole-panel passes, where this drive left ghosts. 0 switches it off, which
+// is the default: a build asks for it with FREEINK_EPDIY_SMALL_CHANGE_DIVISOR=4.
+// 16-level images (displayGray16Image) never take it here: the short table
+// knows black and white only, and those images hold flat grays.
+#ifndef FREEINK_EPDIY_SMALL_CHANGE_DIVISOR
+#define FREEINK_EPDIY_SMALL_CHANGE_DIVISOR 0
+#endif
+constexpr uint32_t kSmallChangeDivisor = FREEINK_EPDIY_SMALL_CHANGE_DIVISOR;
+
 // How a frame reaches the glass.
 enum class Draw : uint8_t {
   Gc16Reinforced,  // trimmed transitions with gentle black/white same-color reinforcement
@@ -349,10 +362,15 @@ enum class Draw : uint8_t {
   TunedClean,   // one black/white clear cycle, then every pixel from white with the calibration table
   TunedCleanFromFront,  // one black/white clear cycle, then every pixel from white, except that a pixel
                         // turning white is cleared from its recorded level
+  Du,           // changed pixels driven straight to black or white with the short table
 };
 
 void drawFront(Draw how) {
   const uint32_t wipeAsked = takeWipe();
+  // The stock DU mode sweeps 20 phases; the short table drives the same black
+  // and white endpoints in 8. Without it the frame is drawn as before.
+  const EpdWaveform* shortDu = my_waveform_short_du();
+  if (how == Draw::Du && !shortDu) how = Draw::Gc16Reinforced;
   // The frame in the front buffer came with its difference image
   // (displayPreparedFrame); only the first run below may use that.
   bool adopted = g_aheadAdopted;
@@ -395,6 +413,7 @@ void drawFront(Draw how) {
   const EpdWaveform* fastStart = my_waveform_fast_start();
   const bool startAligned = how == Draw::Gc16Reinforced && fast && fastStart && !g_pictureTones;
   if (startAligned) waveform = fastStart;
+  if (how == Draw::Du) waveform = shortDu;
 #ifdef MY_WAVEFORM_HAS_TUNED
   // The calibration table, and whether this frame leaves out its top-up of
   // unchanged white and black (kTopUpGapUs). The clean draws keep it: they
@@ -451,6 +470,8 @@ void drawFront(Draw how) {
       }
       case Draw::Gc16All:
         return epd_hl_update_screen_full(&g_hl, MODE_GC16, temperature);
+      case Draw::Du:
+        return epd_hl_update_screen(&g_hl, MODE_DU, temperature);
     }
     return EPD_DRAW_SUCCESS;
   };
@@ -497,7 +518,7 @@ void drawFront(Draw how) {
     esp_timer_start_once(g_powerOffTimer, kPowerHoldUs);
   }
   static const char* const kDrawNames[] = {"GC16 reinforced", "GC16 all", "tuned", "tuned clean",
-                                           "tuned clean from front"};
+                                           "tuned clean from front", "DU"};
   const int64_t endUs = esp_timer_get_time();
   // early: how long the rails had been up when the frame arrived (prePowerTask);
   // power on is then 0, or what was left of the power-up.
@@ -515,7 +536,8 @@ void drawFront(Draw how) {
           static_cast<long long>((endUs - startUs) / 1000),
           static_cast<long long>((poweredUs - startUs) / 1000), static_cast<long long>(earlyUs / 1000),
           static_cast<long long>((drawnUs - poweredUs) / 1000),
-          startAligned ? "start" : how == Draw::Gc16Reinforced && fast ? "trimmed" : "full", epd_last_leading_skip(),
+          how == Draw::Du ? "short" : startAligned ? "start" : how == Draw::Gc16Reinforced && fast ? "trimmed" : "full",
+          epd_last_leading_skip(),
           epd_last_trailing_skip(), swept ? (wipe ? 1 : sweepRefused ? 3 : 2) : 0, phaseAvg, phaseMin, phaseMax,
           rowCost / 10, rowCost % 10, static_cast<unsigned>(err));
 #if FREEINK_EPDIY_FRAME_PARTS_LOG
@@ -546,8 +568,11 @@ void drawFront(Draw how) {
   g_aheadPatched = 0;
   g_glassMatchesFront = err == EPD_DRAW_SUCCESS;
   if (err == EPD_DRAW_SUCCESS) {
+    // A short-drive frame is a built-in table's too, on the pixels it changed;
+    // the rest of the glass keeps the ink it had, which was a built-in
+    // table's already (only black-and-white frames take the short drive).
     g_deepInk = how == Draw::Gc16All;
-    g_builtinInk = how == Draw::Gc16All || how == Draw::Gc16Reinforced;
+    g_builtinInk = how == Draw::Gc16All || how == Draw::Gc16Reinforced || how == Draw::Du;
   }
   if (err != EPD_DRAW_SUCCESS) LOG_ERR(TAG, "EPDiy update failed: 0x%x", static_cast<unsigned>(err));
   xSemaphoreGive(g_powerLock);
@@ -629,6 +654,12 @@ void EpdiyDriver::display(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, R
   } else if (mode == RefreshMode::Fast && changed == 0 && g_glassMatchesFront) {
     takeWipe();
     return;  // nothing to drive; skip the TPS65185 power-up
+  } else if (kSmallChangeDivisor != 0 && mode == RefreshMode::Fast && g_wipeMode == 0 &&
+             changed <= geometry().bufferSize / kSmallChangeDivisor) {
+    // A move in a list or a key press changes a sliver of the screen: the
+    // short table drives those pixels in a few phases instead of a pass over
+    // the whole panel. A frame that asked for the page-turn sweep keeps it.
+    how = Draw::Du;
   }
   g_resyncPending = false;
   g_firstFrameAllPixels = false;
