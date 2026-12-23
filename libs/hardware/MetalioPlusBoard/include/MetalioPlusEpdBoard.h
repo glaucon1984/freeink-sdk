@@ -36,6 +36,12 @@ bool radioActive();
 // For EPDiy's driver, once a frame has been drawn that clears what frames drawn
 // while the radio was on left.
 void radioTracesCleared();
+// Kick-back measurement, with the rails up: start() floats the VCOM pin and
+// starts an acquisition; the caller clocks frames that drive no pixel until
+// read() returns the voltage in mV (0 while it runs); stop() drives VCOM again.
+bool vcomKickbackStart();
+int vcomKickbackRead();
+void vcomKickbackStop();
 
 }  // namespace metalioplus
 }  // namespace freeink

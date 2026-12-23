@@ -401,64 +401,6 @@ void testDisplayTargetGray16() {
   target.setFont(kNotoSansFont);
 }
 
-void testGraySettle() {
-  struct FakeDisplay {
-    bool supported = true;
-    int draws = 0;
-    bool fast = false;
-    const uint8_t* levels = nullptr;
-    bool supportsGray16Image() const { return supported; }
-    bool displayGray16Image(const uint8_t* l, bool, bool f) {
-      ++draws;
-      levels = l;
-      fast = f;
-      return true;
-    }
-  };
-  uint8_t fb[8];
-  uint8_t frame[32];
-  DisplayTarget target(fb, 8, 8, 1, Orientation::LandscapeCounterClockwise);
-  FakeDisplay display;
-  GraySettle settle;
-  settle.cleanEvery = 3;
-  CHECK(!settle.due(100000));  // nothing shown yet
-  settle.frameShown(1000);
-  CHECK(!settle.due(2499));
-  CHECK(settle.due(2500));
-  settle.frameShown(2400);  // a newer frame restarts the wait
-  CHECK(!settle.due(2500));
-  settle.frameShown(0xFFFFFF00u);  // millis() wrap
-  CHECK(settle.due(0xFFFFFF00u + 1500));
-  settle.cancel();
-  CHECK(!settle.due(0xFFFFFFFFu));
-
-  int renders = 0;
-  for (int i = 1; i <= 6; ++i) {
-    std::memset(frame, 0xAA, sizeof(frame));  // stale: run() starts from white
-    settle.frameShown(0);
-    CHECK(settle.run(display, target, frame, sizeof(frame), [&] {
-      ++renders;
-      target.fill(Rect{0, 0, 1, 1}, Paint::solid(Color::Black));
-    }));
-    CHECK(!settle.due(100000));  // one settle per shown frame
-    CHECK_EQ(display.fast, i % 3 != 0);  // every third is a full redraw
-    CHECK_EQ(frame[0], 0xF0);
-    CHECK_EQ(frame[31], 0x00);
-  }
-  CHECK_EQ(renders, 6);
-  CHECK_EQ(display.draws, 6);
-  CHECK(display.levels == frame);
-
-  // No 16-level image support: nothing is rendered or drawn.
-  display.supported = false;
-  CHECK(!settle.run(display, target, frame, sizeof(frame), [&] { ++renders; }));
-  CHECK_EQ(renders, 6);
-  CHECK_EQ(display.draws, 6);
-  // The target was detached after each run.
-  frame[0] = 0x00;
-  target.fill(Rect{0, 0, 1, 1}, Paint::solid(Color::Black));
-  CHECK_EQ(frame[0], 0x00);
-}
 #endif  // FREEINK_UI_GRAY16
 
 void testStackFillsExactly() {
@@ -2052,6 +1994,43 @@ void testListCanUseFullTitleWidthWithShortValue() {
   // Only the extension and its normal gap are reserved, so the title can use
   // the remaining width before the value.
   CHECK_EQ(fullWidthDraw.ops[2].rect.width, 424);
+}
+
+// A value too long for the row is the side that gives way: the label keeps its
+// own width, or half the row when it is long too.
+void testListLongValueGivesWayToLabel() {
+  ListItem item{};
+  item.label = "Username";
+  item.value = "a-very-long-user-name-that-cannot-fit-beside-its-label@a-long-mail-host.example.com";
+
+  ListProps props;
+  props.items = &item;
+  props.count = 1;
+  props.rowHeight = 48;
+  props.labelText.maxLines = 2;
+
+  DeviceContext device = makeDevice();
+  InputSnapshot input;
+  FakeDrawTarget draw;
+  InteractionBuffer<4> interactions;
+  Frame<4> frame(draw, device, input, interactions);
+  list(frame, Rect{0, 0, 480, 48}, props);
+
+  // Fill, value, then label. The label has its full single-line width and the
+  // value has the rest of the 464px band, less the gap.
+  const int16_t labelW = draw.measureText(0, item.label, props.labelText).width;
+  CHECK_EQ(draw.ops[2].rect.width, labelW);
+  CHECK_EQ(draw.ops[1].rect.width, 464 - 10 - labelW);
+  CHECK_EQ(draw.ops[1].rect.right(), 472);
+
+  // A long label and a long value share the band half and half.
+  item.label = "A label that is also far too long to fit beside the value on one line";
+  FakeDrawTarget bothLongDraw;
+  InteractionBuffer<4> bothLongInteractions;
+  Frame<4> bothLongFrame(bothLongDraw, device, input, bothLongInteractions);
+  list(bothLongFrame, Rect{0, 0, 480, 48}, props);
+  CHECK_EQ(bothLongDraw.ops[1].rect.width, 464 - 10 - 232);
+  CHECK_EQ(bothLongDraw.ops[2].rect.width, 232);
 }
 
 // RTL mirrors list()'s row layout: icon and label move to the trailing
@@ -3926,6 +3905,130 @@ void testQwertyKeyboardComponent() {
   keyboard.spaceLabel = nullptr;
   qwertyKeyboard(frame, Rect{0, 0, 480, 160}, keyboard);
   CHECK_EQ(draw.countKind(FakeDrawTarget::Op::Line), 1u);  // Apps can restore the Space rule.
+}
+
+void testKeyboardBlackKeyFlash() {
+  FakeDrawTarget draw;
+  DeviceContext device = makeDevice();
+  InputSnapshot input;
+  InteractionBuffer<40> interactions;
+  Frame<40> frame(draw, device, input, interactions);
+
+  KeyboardProps props;
+  props.layout = &builtinKeyboardLayout(KeyboardLayoutId::QwertyEn);
+  props.keyAction = 400;
+  props.background = Paint::none();
+  keyboard(frame, Rect{0, 0, 480, 160}, props);
+
+  // With no panel fill, the first op is the first key's at-rest background.
+  CHECK_EQ(draw.ops[0].kind, FakeDrawTarget::Op::Fill);
+  CHECK_EQ(draw.ops[0].color, Color::White);
+  const Rect qRect = draw.ops[0].rect;
+  CHECK(qRect.width > 2 * (props.keyRadius + 1));
+
+  const auto overlaps = [](const Rect& a, const Rect& b) {
+    return a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
+  };
+  const auto sameRect = [](const Rect& a, const Rect& b) {
+    return a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height;
+  };
+
+  // Default flash style: the flashing key paints the focused dither.
+  interactions.setFlash(400, 'q');
+  draw.opCount = 0;
+  interactions.clear();
+  keyboard(frame, Rect{0, 0, 480, 160}, props);
+  bool focusedDither = false;
+  for (size_t i = 0; i < draw.opCount; ++i) {
+    const FakeDrawTarget::Op& op = draw.ops[i];
+    focusedDither |= op.kind == FakeDrawTarget::Op::Fill && op.paint == PaintKind::Dither && sameRect(op.rect, qRect);
+  }
+  CHECK(focusedDither);
+
+  // BlackFill flash: a solid black square inset past the border and the
+  // corner anti-aliasing, the key at rest underneath, its label drawn
+  // white over it, and no dither — a flash cycle must only ever drive
+  // black/white pixels.
+  draw.opCount = 0;
+  interactions.clear();
+  keyboard(frame, Rect{0, 0, 480, 160}, props, std::true_type{});
+  const int16_t inset = static_cast<int16_t>(props.keyRadius) + 1;
+  const Rect want{static_cast<int16_t>(qRect.x + inset), static_cast<int16_t>(qRect.y + inset),
+                  static_cast<int16_t>(qRect.width - 2 * inset), static_cast<int16_t>(qRect.height - 2 * inset)};
+  bool blackSquare = false;
+  bool restFill = false;
+  bool ditherLeak = false;
+  bool whiteLabel = false;
+  size_t otherLabelOverKey = 0;
+  for (size_t i = 0; i < draw.opCount; ++i) {
+    const FakeDrawTarget::Op& op = draw.ops[i];
+    if (op.kind != FakeDrawTarget::Op::Fill) {
+      if (op.kind == FakeDrawTarget::Op::Text && overlaps(op.rect, qRect)) {
+        if (op.color == Color::White && op.align == TextAlign::Center) whiteLabel = true;
+        else ++otherLabelOverKey;
+      }
+      continue;
+    }
+    blackSquare |= op.paint == PaintKind::Solid && op.color == Color::Black && sameRect(op.rect, want);
+    restFill |= op.paint == PaintKind::Solid && op.color == Color::White && sameRect(op.rect, qRect);
+    ditherLeak |= op.paint == PaintKind::Dither && sameRect(op.rect, qRect);
+  }
+  CHECK(blackSquare);
+  CHECK(restFill);
+  CHECK(!ditherLeak);
+  // The label draws once, inverted white over the black square.
+  CHECK(whiteLabel);
+  CHECK_EQ(otherLabelOverKey, 0u);
+
+  // Only the flashing key gets the square; a same-action neighbour stays clean.
+  bool neighborBlack = false;
+  for (size_t i = 0; i < draw.opCount; ++i) {
+    const FakeDrawTarget::Op& op = draw.ops[i];
+    neighborBlack |= op.kind == FakeDrawTarget::Op::Fill && op.paint == PaintKind::Solid &&
+                     op.color == Color::Black && !sameRect(op.rect, want) && !overlaps(op.rect, qRect);
+  }
+  CHECK(!neighborBlack);
+
+  // Frame::isFlashing mirrors the buffer for components that repaint the
+  // flash target themselves.
+  CHECK(frame.isFlashing(400, 'q'));
+  CHECK(!frame.isFlashing(400, 'w'));
+  interactions.clearFlash();
+  CHECK(!frame.isFlashing(400, 'q'));
+
+  // An icon key (Delete) flashes its glyph white over the black square too,
+  // not a bare square: the glyph draws the same icon the resting key shows.
+  int16_t deleteValue = 0;
+  bool hasDelete = false;
+  for (uint8_t r = 0; r < props.layout->rowCount; ++r) {
+    for (uint8_t k = 0; k < props.layout->rows[r].count; ++k) {
+      const KeyboardKey& key = props.layout->rows[r].keys[k];
+      if (key.kind == KeyKind::Delete) {
+        deleteValue = key.value;
+        hasDelete = true;
+      }
+    }
+  }
+  CHECK(hasDelete);
+  interactions.setFlash(400, deleteValue);
+  draw.opCount = 0;
+  interactions.clear();
+  keyboard(frame, Rect{0, 0, 480, 160}, props, std::true_type{});
+  bool deleteGlyphOverSquare = false;
+  size_t blackSquares = 0;
+  Rect squareRect{};
+  for (size_t i = 0; i < draw.opCount; ++i) {
+    const FakeDrawTarget::Op& op = draw.ops[i];
+    if (op.kind == FakeDrawTarget::Op::Fill && op.paint == PaintKind::Solid && op.color == Color::Black) {
+      ++blackSquares;
+      squareRect = op.rect;
+    }
+    if (op.kind == FakeDrawTarget::Op::Bitmap && op.paint == PaintKind::Solid && op.color == Color::White) {
+      deleteGlyphOverSquare = overlaps(squareRect, op.rect);
+    }
+  }
+  CHECK(deleteGlyphOverSquare);
+  CHECK_EQ(blackSquares, 1u);
 }
 
 void testLocalizedKeyboardLayout() {
@@ -6359,7 +6462,6 @@ int main() {
   testDisplayTargetAlphaFont();
 #if FREEINK_UI_GRAY16
   testDisplayTargetGray16();
-  testGraySettle();
 #endif
   testCenteredDigitInk();
   testStackFillsExactly();
@@ -6400,6 +6502,7 @@ int main() {
   testListNavScrollsClippedListWithinRowEstimate();
   testListNavFittingListKeepsFullWidthTouchRects();
   testListCanUseFullTitleWidthWithShortValue();
+  testListLongValueGivesWayToLabel();
   testListRtlMirrorsIconAndValueSides();
   testListRtlMirrorsToggleSide();
   testListValueIconSlot();
@@ -6434,6 +6537,7 @@ int main() {
   testEReaderSettingsComponents();
   testLvglParityControls();
   testQwertyKeyboardComponent();
+  testKeyboardBlackKeyFlash();
   testLocalizedKeyboardLayout();
   testGermanAndFrenchLetters();
   testCompactLayoutsMatchBuiltin();

@@ -73,11 +73,6 @@ struct Ssd1677Config {
   // halfRefreshTemp written) instead of the OTP sequences; nullptr keeps OTP.
   const unsigned char* fullLut = nullptr;
   const unsigned char* halfLut = nullptr;
-  // FULL keeps the previous frame in RED and runs with CTRL1 normal, so the OTP
-  // waveform sees each pixel's real old level instead of the bypass's all-zero
-  // plane. Falls back to the bypass when RED holds no B/W frame (cold start,
-  // just after grayscale).
-  bool fullFromPrevious = false;
   // Clean retained panel content on first paint, including turnOff requests.
   bool initialHalfRefresh = false;
   const unsigned char* readerFastLut = nullptr;  // FAST while reading; nullptr uses fastLut (stock YRD/OPM use OTP)
@@ -87,6 +82,11 @@ struct Ssd1677Config {
   const unsigned char* textAaLut = nullptr;
   bool piccoStockGrayscale = false;  // YRD/OPM: 105-byte gray tables and OTP reader waveform.
   bool piccoWaveforms = false;  // BOOX panel-specific power sequences.
+  // Power the rails down after a custom-LUT gray pass (overlay or absolute)
+  // even when the caller keeps power. 0xCC carries no disable bits, so
+  // otherwise the gray LUT's VCOM (which overrides the panel's OTP value)
+  // stays applied as a DC bias until the next page turn.
+  bool grayPowerDownAfter = false;
 };
 
 // Standard config (Xteink X4 / GDEQ0426T82). Panel mounting (mirror/180°) is NOT
@@ -105,6 +105,7 @@ class Ssd1677Driver : public PanelDriver {
 
   void begin(EpdBus& bus) override;
   void deepSleep(EpdBus& bus) override;
+  void imageGrayLevels(uint8_t levels[4]) const override;
   void powerOffBetweenFrames(EpdBus& bus) override;
 
   void display(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, RefreshMode mode, bool turnOff) override;
@@ -120,6 +121,7 @@ class Ssd1677Driver : public PanelDriver {
 
   void requestResync(uint8_t) override {
     _textAa.invalidate();
+    _textAaRestoreOwed = false;
     if (_absoluteInput) _piccoAbsoluteRetained = false;
     _needsGrayClear = true;
     _absoluteInput = false;
@@ -156,6 +158,9 @@ class Ssd1677Driver : public PanelDriver {
   void setCustomLut(EpdBus& bus, bool enabled, const unsigned char* data) override;
 
  private:
+  // Uploads a 110-byte LUT; silentRow (0..4) has its ten phase-level bytes sent
+  // as zero, so that code drives nothing.
+  void loadLut(EpdBus& bus, const unsigned char* data, int silentRow);
   X4ProTextAa _textAa;
   const unsigned char* _textLut = nullptr;
   uint8_t* _piccoOld = nullptr;
@@ -163,11 +168,31 @@ class Ssd1677Driver : public PanelDriver {
   bool _piccoGrayPending = false;
   bool _piccoAbsoluteRetained = false;
   bool _pendingFrameSync = false;
+  // X4 Pro / X4 Classic page turns (turnRefresh). The last B/W frame shown, the
+  // baseline a turn is diffed against; while _ramHoldsTurn, the controller RAM
+  // holds a turn's changed-pixel planes instead of that frame.
+  uint8_t* _turnPrev = nullptr;
+  bool _turnPrevValid = false;
+  bool _ramHoldsTurn = false;
+  // X4 Pro: text pages pick one of four waveforms, as stock firmware does.
+  TextPagePolicy _textPolicy;
+  bool _stockTextPages = false;
+  const uint8_t* turnBaseline(const uint8_t* prev) const;
+  void rememberFrame(const uint8_t* fb);
+  void syncTurnRam(EpdBus& bus);
+  void turnRefresh(EpdBus& bus, const uint8_t* fb, const uint8_t* old, bool turnOff, bool async);
   bool _darkBackground = false;
   bool _readerRefresh = false;
   bool _afterReader = false;  // last refresh presented a book page
   bool _needsGrayClear = false;
   bool _absoluteInput = false;
+  // Cleanup after a text page leaves its selectors in RED; restore on demand.
+  bool _textAaRestoreOwed = false;
+  // True when a B/W refresh with these arguments diffs against RED as it is.
+  bool refreshReadsRed(const uint8_t* prev, RefreshMode mode) const;
+  // Writes the shown text page into RED if owed and needed. Call before
+  // _textAa.invalidate().
+  void restoreTextAaBaseline(EpdBus& bus, bool needOldPlane);
   void writeGrayRam(EpdBus& bus, uint8_t command, const uint8_t* data, uint16_t len);
   void initController(EpdBus& bus);
   void setRamArea(EpdBus& bus, uint16_t x, uint16_t y, uint16_t w, uint16_t h);
@@ -199,7 +224,6 @@ class Ssd1677Driver : public PanelDriver {
   // Async 0xFC updates cannot issue the separate power-off activation until the
   // display waveform completes; displayFinish() consumes this flag.
   bool _pendingPowerOff = false;
-  bool _fullFromPrevious = false;  // the refresh in progress is a FULL against RED's old frame
   // First paint after begin() (boot or deep-sleep wake) must be a full refresh to
   // clear whatever is physically on the panel (e.g. the black boot screen) and set
   // a clean differential baseline. Also applies when an incremental board opts
