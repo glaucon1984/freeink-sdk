@@ -629,8 +629,14 @@ void FrontlightManager::apply() {
   uint32_t ceiling = full;
 #if FREEINK_DEVICE_METALIO_EINK4_PLUS
   // Metalio (11/2026): full-scale frontlight duty grays the display edges on
-  // some units; their firmware 2.0.80 stops each string at 10%.
-  if (BoardConfig::isMetalioEInk4Plus()) ceiling = full / 10u;
+  // some units; their firmware 2.0.80 stops each string at 10%. A build may
+  // ask for another ceiling, in percent of full duty.
+#ifndef FREEINK_METALIOPLUS_FRONTLIGHT_CEILING_PERCENT
+#define FREEINK_METALIOPLUS_FRONTLIGHT_CEILING_PERCENT 10
+#endif
+  static_assert(FREEINK_METALIOPLUS_FRONTLIGHT_CEILING_PERCENT >= 1 && FREEINK_METALIOPLUS_FRONTLIGHT_CEILING_PERCENT <= 100,
+                "frontlight ceiling is a percentage of full duty");
+  if (BoardConfig::isMetalioEInk4Plus()) ceiling = full * FREEINK_METALIOPLUS_FRONTLIGHT_CEILING_PERCENT / 100u;
 #endif
 
   // Convert brightness to PWM precision BEFORE splitting it between channels.
