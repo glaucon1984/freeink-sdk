@@ -4,6 +4,7 @@
 
 #if FREEINK_DRIVER_SQUID
 #include <SquidPanel.h>
+#include <SquidPanelVcom.h>
 #include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_system.h>
@@ -39,8 +40,11 @@ constexpr char kVcomNvsKey[] = "vcom_mv";
 constexpr char kVcomAutoAttemptsNvsKey[] = "vcom_mv_auto";
 constexpr int32_t kVcomAutoAttemptLimit = 3;
 // The rails stay up this long after a frame, with VCOM off, so the next frame
-// skips the power-up.
-constexpr uint32_t kPowerHoldMs = 30 * 1000;
+// skips the power-up. 0: the panel is powered off after every frame.
+#ifndef FREEINK_SQUID_POWER_HOLD_MS
+#define FREEINK_SQUID_POWER_HOLD_MS (30 * 1000)
+#endif
+constexpr uint32_t kPowerHoldMs = FREEINK_SQUID_POWER_HOLD_MS;
 // A stored VCOM outside this range is ignored.
 constexpr int kVcomMinMillivolts = 500;
 constexpr int kVcomMaxMillivolts = 5000;
@@ -64,6 +68,7 @@ struct State {
   bool basePending = false;        // front holds a grey overlay's B/W base, not drawn yet
   RefreshMode baseMode = RefreshMode::Fast;
   bool deepInk = false;  // the last draw drove every pixel
+  int appliedVcom = 0;   // mV the power supply was last given; 0: not known
 
   TaskHandle_t passTask = nullptr;
   SemaphoreHandle_t passDone = nullptr;
@@ -166,6 +171,25 @@ uint32_t mapGray16Image(const uint8_t* levels, bool& grayTargets, bool inverted 
 
 // ---- passes ----
 
+// Gives the power supply the VCOM to drive: the one a consumer asks for
+// (SquidPanelVcom), or else the driver's own. Called between updates, on the
+// task that draws.
+void syncVcom() {
+  if (!SQUID_PANEL.setVcomMillivolts) return;
+  SquidPanelVcom& vcom = squidPanelVcom();
+  const int requested = vcom.requestedMillivolts.load(std::memory_order_relaxed);
+  const int target = requested > 0 ? requested : vcom.ownMillivolts.load(std::memory_order_relaxed);
+  if (target <= 0 || target == state.appliedVcom) return;
+  const squid_err_t result = SQUID_PANEL.setVcomMillivolts(target);
+  if (result != SQUID_OK) {
+    LOG_ERR(TAG, "VCOM %d mV refused (result %d); still %d mV", target, static_cast<int>(result), state.appliedVcom);
+    return;
+  }
+  LOG_INF(TAG, "VCOM %d mV (%s), was %d mV", target, requested > 0 ? "asked for" : "the driver's own",
+          state.appliedVcom);
+  state.appliedVcom = target;
+}
+
 // Picks the pass for a B/W frame. False: nothing to draw.
 bool planDraw(const RefreshMode mode, const uint32_t changed, const uint32_t total, squid_refresh_t& how) {
   how = mode == RefreshMode::Fast ? SQUID_REFRESH_PARTIAL : SQUID_REFRESH_FULL;
@@ -199,6 +223,7 @@ bool planGray16(const bool fast, const uint32_t changed, const uint32_t total, c
 // the glass shows (first frame, after a failure).
 bool drawFront(squid_refresh_t how) {
   if (state.shuttingDown) return false;
+  syncVcom();
   squid_display_stats_t stats;
   const squid_err_t result = squid_display_update(state.display, state.front, how, &stats);
   static const char* const kRefreshNames[] = {"fast", "partial", "full", "clear"};
@@ -317,6 +342,10 @@ int calibrateAndStoreVcom() {
     return 0;
   }
   LOG_INF(TAG, "VCOM calibrated: -%d mV", millivolts);
+  // The display drives it from now on; a VCOM asked for through SquidPanelVcom
+  // comes back with the next frame (syncVcom).
+  state.appliedVcom = millivolts;
+  squidPanelVcom().ownMillivolts.store(millivolts, std::memory_order_relaxed);
   if (!storeNvsInt(kVcomNvsKey, millivolts)) {
     LOG_ERR(TAG, "VCOM calibration: could not store %d mV; it is lost at the next boot", millivolts);
     return 0;
@@ -374,6 +403,8 @@ void SquidDriver::begin(EpdBus& bus) {
   }
   LOG_INF(TAG, "SQUID ready: frame %lu us, VCOM %d mV (0: board default)",
           static_cast<unsigned long>(squid_display_timing(state.display)->frame_us), storedVcom);
+  state.appliedVcom = storedVcom ? storedVcom : SQUID_PANEL.defaultVcomMillivolts;
+  squidPanelVcom().ownMillivolts.store(state.appliedVcom, std::memory_order_relaxed);
   // The hold timer does not run across a restart.
   const esp_err_t handlerStatus = esp_register_shutdown_handler([] {
     state.shuttingDown = true;

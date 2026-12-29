@@ -23,6 +23,13 @@ struct SquidGreyLevels {
 struct SquidPanel {
   squid_board_t board;  // the panel size must match the profile's displayWidth/Height
   SquidGreyLevels greys;
+  // The VCOM the board's power supply drives when the display is created
+  // without one, in mV below ground.
+  int defaultVcomMillivolts;
+  // Sets the VCOM to drive from now on (squid_power_ops_t.set_vcom_millivolts
+  // of the supply create_power made). nullptr: the board cannot change it after
+  // creation, and SquidDriver ignores SquidPanelVcom's request.
+  squid_err_t (*setVcomMillivolts)(int millivolts);
 };
 
 }  // namespace freeink

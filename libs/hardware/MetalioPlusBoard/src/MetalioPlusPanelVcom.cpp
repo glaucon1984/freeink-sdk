@@ -1,8 +1,13 @@
 #include "MetalioPlusPanelVcom.h"
 
 #include <Arduino.h>
+#include <BoardConfig.h>
 #include <HardwareSerial.h>
 #include <MetalioEInk4PlusBoard.h>
+#if FREEINK_DRIVER_SQUID
+#include <MetalioPlusPanelIdle.h>
+#include <SquidPanelVcom.h>
+#endif
 
 #include <cstdio>
 #include <cstdlib>
@@ -147,6 +152,30 @@ PanelRecordResult readPanelRecord(PanelRecord& out) {
   if (replied && parseRecord(line, out)) return PanelRecordResult::Found;
   return link.anyLine ? PanelRecordResult::NoRecord : PanelRecordResult::NoAnswer;
 }
+
+#if FREEINK_DRIVER_SQUID
+// With EPDiy these are in MetalioPlusEpdBoard.cpp, next to the power sequence
+// that uses the value. SQUID owns that sequence; SquidDriver reads the request.
+
+bool setPanelVcomMv(int mv) {
+  if (mv != 0 && (mv < MIN_VCOM_MV || mv > MAX_VCOM_MV || mv % 10 != 0)) return false;
+  squidPanelVcom().requestedMillivolts.store(mv, std::memory_order_relaxed);
+  return true;
+}
+
+int panelOwnVcomMv() {
+  const int own = squidPanelVcom().ownMillivolts.load(std::memory_order_relaxed);
+  return own > 0 ? own : DEFAULT_VCOM_MV;
+}
+
+int panelVcomMv() {
+  const int requested = squidPanelVcom().requestedMillivolts.load(std::memory_order_relaxed);
+  return requested > 0 ? requested : panelOwnVcomMv();
+}
+
+// SQUID parks the scan lines itself; there is nothing to hold for the radio.
+void setRadioActive(bool active) { (void)active; }
+#endif
 
 }  // namespace metalioplus
 }  // namespace freeink

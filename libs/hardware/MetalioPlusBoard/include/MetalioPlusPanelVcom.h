@@ -25,8 +25,18 @@ constexpr int DEFAULT_VCOM_MV = 1200;
 constexpr int MIN_VCOM_MV = 1000;
 constexpr int MAX_VCOM_MV = 3000;
 // False, and no change, if mv is out of range or not a multiple of 10.
+//
+// With the SQUID driver the value is taken before the next frame, and 0 is
+// accepted too: it gives the choice back to the driver, which calibrates the
+// panel's VCOM once and stores it (SquidDriver.h). With EPDiy there is no such
+// value and 0 is out of range.
 bool setPanelVcomMv(int mv);
+// The value in use: the one set here, or else the driver's own.
 int panelVcomMv();
+// What the driver uses when none is set here: SQUID's stored calibration
+// (DEFAULT_VCOM_MV until there is one, or before the display has started), and
+// DEFAULT_VCOM_MV with EPDiy.
+int panelOwnVcomMv();
 
 enum class PanelRecordResult : uint8_t {
   Found,     // a valid record: vcomMv and panelId are filled in

@@ -111,8 +111,25 @@ inline constexpr squid_tps65185_power_config_t POWER = {
     .vcom_calibration = nullptr,  // SQUID's defaults
 };
 
+// The supply's operations as the display got them, kept for setVcomMillivolts().
+inline squid_power_ops_t& powerOps() {
+  static squid_power_ops_t ops = {};
+  return ops;
+}
+
 inline squid_err_t createPower(void*, const squid_power_options_t* options, squid_power_ops_t* power) {
-  return squid_tps65185_create_ops(&POWER, options, power);
+  const squid_err_t result = squid_tps65185_create_ops(&POWER, options, power);
+  if (result == SQUID_OK) powerOps() = *power;
+  return result;
+}
+
+// Takes effect at once if the panel is powered, otherwise at the next power-up.
+// The supply takes its own lock, so any task may call this; SquidDriver does so
+// between updates.
+inline squid_err_t setVcomMillivolts(int millivolts) {
+  const squid_power_ops_t& ops = powerOps();
+  if (!ops.set_vcom_millivolts) return SQUID_ERR_UNSUPPORTED;
+  return ops.set_vcom_millivolts(ops.context, millivolts);
 }
 
 inline constexpr SquidPanel PANEL = {
@@ -136,6 +153,8 @@ inline constexpr SquidPanel PANEL = {
             .read_temperature = readTemperature,
         },
     .greys = {.textDark = 4, .textLight = 6, .pictureDark = 5, .pictureLight = 10},
+    .defaultVcomMillivolts = POWER.vcom_millivolts,
+    .setVcomMillivolts = setVcomMillivolts,
 };
 
 }  // namespace squidpanel

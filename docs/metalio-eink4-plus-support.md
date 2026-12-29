@@ -289,11 +289,23 @@ differs from the EPDiy driver in these ways:
 | VCOM | Read on every boot | Calibrated once and stored |
 
 Like the EPDiy driver, it holds the rails for 30 s after a frame with VCOM off.
+`-DFREEINK_SQUID_POWER_HOLD_MS=<ms>` changes the hold; 0 powers the panel off
+after every frame.
 
 The calibration takes about 7 s. It runs on boots without a stored value, at
 most three times, and on request through `FreeInkDisplay::calibrateVcom()`,
 which returns the VCOM in mV. Until one succeeds the panel gets the default of
 1200 mV. The image can fade while it runs, so redraw afterwards.
+
+A consumer that has a VCOM of its own for the panel (the value on its label, or
+a user's choice) asks for it through `SquidPanelVcom.h` in BoardConfig, or on
+this board through `setPanelVcomMv()` in `MetalioPlusPanelVcom.h`, the call the
+EPDiy build has. The driver gives it to the power supply before the next frame,
+and goes back to its own value when the request is cleared (0). A calibration
+still measures and stores the panel's value while a request is in force; the
+request comes back with the frame after it. With SQUID the `MetalioPlusBoard`
+library is needed only for that header and the factory record reader beside it;
+its EPDiy glue compiles away.
 
 ### Calibrating the 16 levels
 

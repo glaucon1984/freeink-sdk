@@ -1,3 +1,10 @@
+#include <BoardConfig.h>
+
+// The EPDiy glue. A build that drives the panel with SQUID still lists this
+// library for the factory record reader (MetalioPlusPanelVcom.cpp) and has no
+// EPDiy headers.
+#if FREEINK_DRIVER_EPDIY
+
 #include "MetalioPlusEpdBoard.h"
 
 #include <MetalioPlusPanelIdle.h>
@@ -385,6 +392,8 @@ bool setPanelVcomMv(int mv) {
 
 int panelVcomMv() { return vcomMv; }
 
+int panelOwnVcomMv() { return DEFAULT_VCOM_MV; }
+
 void setRadioActive(bool active) {
   if (!FREEINK_METALIOPLUS_XSTL_LOW_WITH_RADIO) return;
   radioOn.store(active, std::memory_order_relaxed);
@@ -399,3 +408,5 @@ bool xstlHeldLowAtPowerUp() { return parkedLow.load(std::memory_order_relaxed); 
 
 }  // namespace metalioplus
 }  // namespace freeink
+
+#endif  // FREEINK_DRIVER_EPDIY
