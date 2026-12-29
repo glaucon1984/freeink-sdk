@@ -184,6 +184,31 @@ comparing that frame with the one given and redoing what differed) and `groups=`
 (how many 8-pixel groups were redone). Preparing a frame ahead writes a line of
 its own, `frame ahead ms:`.
 
+### White on black, and a cleaning frame that also changes the picture
+
+Two things for a host that draws white on black (inverted output). Both were
+judged by eye on one Metalio E-Ink4-Plus; no host test covers them.
+
+The trimmed table a Fast frame is drawn with favours white: a pixel going to
+black gets 11 phases and a pixel going to white 18. That erases old text well on
+a white page and badly on a black one, where the text of the page before stayed
+lighter than the black around it. `setBackgroundHint(true)`, which the facade
+sends with `setInverted()`, makes Fast frames use the mirror image, built by the
+display driver as `my_waveform_fast_dark()` and its start-aligned copy: 18
+phases to black, 11 to white. The top-up of pixels that stay is the same.
+
+`-DFREEINK_EPDIY_CHANGE_BEFORE_CLEAN=1` draws a Half frame that also changes
+the picture, straight after a Fast frame, in two passes: the change as a Fast
+frame, then the every-pixel pass over a picture that no longer changes. A Full
+frame that changes the picture is split after any frame. In one pass a pixel
+that changes takes the table's direct transition and a pixel that stays is
+driven through the other color and back, and the two did not end at the same
+black: the text of the page just left showed darker than the background after a
+reader's cleaning refresh, and not after a refresh of an unchanged page. It
+costs one Fast frame on those refreshes. The default, 0, is one pass as before.
+The grayscale base path (`displayGrayscaleBase()` with a Half or Full fallback)
+is not split.
+
 ### A frame prepared ahead
 
 Between a host asking for a page of text and the panel starting to change, the

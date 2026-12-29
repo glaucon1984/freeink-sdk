@@ -61,6 +61,11 @@ class EpdiyDriver : public PanelDriver {
   // True (a page with pictures): overlay grays at a third and two thirds of
   // the way to the paper instead of text's darker edge levels.
   void setOverlayFullTone(bool fullTone) override;
+  // True while the host draws white on black (inverted output). Fast frames
+  // then use the trimmed table made for a black page, which drives a pixel to
+  // black for longer than to white; the usual one does the opposite, and on a
+  // black page leaves the text it erased lighter than the black around it.
+  void setBackgroundHint(bool darkBackground) override;
   // The next Fast frame is drawn as ten bands, each starting its waveform one
   // phase (about 12 ms) after the one before, so the page appears as a sweep
   // of about a tenth of a second and the frame ends that much later. The

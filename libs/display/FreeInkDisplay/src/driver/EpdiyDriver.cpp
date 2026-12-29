@@ -337,6 +337,11 @@ bool g_deepInk = false;
 // The glass holds a frame of a built-in table (every pixel or changed pixels);
 // its ink is deeper than the calibration table's clearing reaches.
 bool g_builtinInk = false;
+// The host draws white on black (setBackgroundHint).
+bool g_darkBackground = false;
+// The last frame drawn was a Fast one from a built-in table: a page turned in
+// a reader, say (see kChangeBeforeClean).
+bool g_lastWasFastPage = false;
 
 // The wipe asked for the next frame (setNextFrameWipe) as EPDiy mode bits, or
 // 0. One display call takes it, whether or not that call sweeps.
@@ -364,6 +369,23 @@ uint32_t takeWipe() {
 #define FREEINK_EPDIY_SMALL_CHANGE_DIVISOR 0
 #endif
 constexpr uint32_t kSmallChangeDivisor = FREEINK_EPDIY_SMALL_CHANGE_DIVISOR;
+
+// 1: a Half frame that also changes the picture, straight after a Fast frame
+// (a reader's cleaning refresh every few pages, which arrives with the next
+// page), and a Full frame that changes it after any frame (a refresh asked for
+// by name, such as a book page drawn again as another screen closes), are
+// drawn in two passes: the change as a Fast frame, then the every-pixel pass
+// over a picture that no longer changes. In one pass a pixel
+// that changes takes the table's direct transition and a pixel that stays is
+// driven through the other color and back, and the two do not end at the same
+// black or white: the text of the page just left showed darker than the black
+// around it after such a refresh, and not after one of an unchanged page
+// (measured by eye on the Metalio E-Ink4-Plus, white text on black, 12/2026).
+// Costs one Fast frame on those refreshes. 0, the default: one pass.
+#ifndef FREEINK_EPDIY_CHANGE_BEFORE_CLEAN
+#define FREEINK_EPDIY_CHANGE_BEFORE_CLEAN 0
+#endif
+constexpr bool kChangeBeforeClean = FREEINK_EPDIY_CHANGE_BEFORE_CLEAN != 0;
 
 // 16-level images take the short drive too, their grays landing on the nearest
 // of black and white until a pass over the whole panel redraws them (FreeInk
@@ -450,6 +472,16 @@ enum class Draw : uint8_t {
   Du,           // changed pixels driven straight to black or white with the short table, unchanged black
                 // and white topped up; a gray target lands as its nearest tone
 };
+
+// True when a Half or Full request is to be drawn as its change first and the
+// every-pixel pass after (kChangeBeforeClean). Ask before planDraw(), which
+// clears the pending resync: a frame that has to resync is drawn in one pass,
+// since the glass is not known to show the last frame.
+bool changeBeforeClean(const RefreshMode mode, const uint32_t changed) {
+  return kChangeBeforeClean && mode != RefreshMode::Fast && changed > 0 &&
+         (g_lastWasFastPage || mode == RefreshMode::Full) && g_glassMatchesFront && !g_firstFrameAllPixels &&
+         !g_resyncPending;
+}
 
 // Which pass a B/W request wants. `changed` counts 8-pixel groups of `total`;
 // false when the glass already shows the frame and nothing needs driving.
@@ -571,12 +603,17 @@ bool drawFront(Draw how, const bool grayApprox = false) {
   const int temperature = static_cast<int>(epd_ambient_temperature());
   // The trimmed table reinforces same-color endpoints; cleanup keeps the full erase/redraw table.
   const EpdWaveform* fast = my_waveform_fast();
+  const EpdWaveform* fastStart = my_waveform_fast_start();
+  // White on black: the pair made for a black page, when both were built.
+  if (g_darkBackground && my_waveform_fast_dark() && my_waveform_fast_start_dark()) {
+    fast = my_waveform_fast_dark();
+    fastStart = my_waveform_fast_start_dark();
+  }
   const EpdWaveform* waveform = how == Draw::Gc16Reinforced && fast ? fast : &MY_WAVEFORM;
   // A page of text gets the trimmed table with every transition starting in
   // the frame's first phase: black and white change at once instead of waiting
   // for the gray edges, which take longest. A page with pictures keeps the
   // trimmed table, whose grays all arrive together.
-  const EpdWaveform* fastStart = my_waveform_fast_start();
   const bool startAligned = how == Draw::Gc16Reinforced && fast && fastStart && !g_pictureTones;
   if (startAligned) waveform = fastStart;
   if (how == Draw::Du) waveform = shortDu;
@@ -784,6 +821,7 @@ bool drawFront(Draw how, const bool grayApprox = false) {
     g_builtinInk = how == Draw::Gc16All || how == Draw::Gc16Clean || how == Draw::Gc16Reinforced ||
                    (how == Draw::Du && !kGray16SmallChangeDu);
   }
+  g_lastWasFastPage = err == EPD_DRAW_SUCCESS && (how == Draw::Gc16Reinforced || how == Draw::Du) && !grayApprox;
   if (err != EPD_DRAW_SUCCESS) LOG_ERR(TAG, "EPDiy update failed: 0x%x", static_cast<unsigned>(err));
   if (g_powerLock) xSemaphoreGive(g_powerLock);
   return err == EPD_DRAW_SUCCESS;
@@ -974,8 +1012,11 @@ void EpdiyDriver::display(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, R
   const uint32_t changed = expandFrame(fb);
   g_expandUs = esp_timer_get_time() - expandStartUs;
   g_basePending = false;  // a plain frame replaces any staged grayscale base
+  const bool changeFirst = changeBeforeClean(mode, changed);
   Draw how;
   if (!planDraw(mode, changed, geometry().bufferSize, how)) return;
+  // The change as a Fast frame; if it fails, the every-pixel pass still follows.
+  if (changeFirst && how == Draw::Gc16All) drawFront(Draw::Gc16Reinforced);
   drawFront(how);
 }
 
@@ -1003,8 +1044,11 @@ bool EpdiyDriver::displayStart(EpdBus& bus, const uint8_t* fb, const uint8_t* pr
   const uint32_t changed = expandFrame(fb);
   g_expandUs = esp_timer_get_time() - expandStartUs;
   g_basePending = false;  // a plain frame replaces any staged grayscale base
+  const bool changeFirst = changeBeforeClean(mode, changed);
   Draw how;
   if (!planDraw(mode, changed, geometry().bufferSize, how)) return false;
+  // The change inline, as a Fast frame; the every-pixel pass is the one deferred.
+  if (changeFirst && how == Draw::Gc16All) drawFront(Draw::Gc16Reinforced);
   if (queuePass(how, /*grayApprox=*/false)) return true;
   drawFront(how);  // no worker: complete inline, as a false return promises
   return false;
@@ -1070,6 +1114,8 @@ void EpdiyDriver::displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, cons
 }
 
 void EpdiyDriver::setOverlayFullTone(bool fullTone) { g_pictureTones = fullTone; }
+
+void EpdiyDriver::setBackgroundHint(bool darkBackground) { g_darkBackground = darkBackground; }
 
 void EpdiyDriver::setNextFrameWipe(WipeDirection direction) {
   // EPDiy's two orientation bits: 0 and 3 put the bands along the rows, 1 and
